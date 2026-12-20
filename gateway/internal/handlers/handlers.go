@@ -122,11 +122,12 @@ func (s *Server) SwitchRole(w http.ResponseWriter, r *http.Request) {
 }
 
 type queryRequest struct {
-	Query        string `json:"query"`
-	AsOfDate     string `json:"as_of_date"`
-	TopK         int32  `json:"top_k"`
-	AblationMode string `json:"ablation_mode"`
-	BypassCache  bool   `json:"bypass_cache"`
+	Query         string `json:"query"`
+	AsOfDate      string `json:"as_of_date"`
+	TopK          int32  `json:"top_k"`
+	AblationMode  string `json:"ablation_mode"`
+	BypassCache   bool   `json:"bypass_cache"`
+	RetrievalOnly bool   `json:"retrieval_only"`
 }
 
 type sseMetadataEnvelope struct {
@@ -189,11 +190,15 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 
 	tenantID := claims.TenantID
 	role := claims.Role
-	exactKey := cache.ExactKey(tenantID, role, asOf, queryText)
+	cacheScope := asOf
+	if req.RetrievalOnly {
+		cacheScope = asOf + ":ret"
+	}
+	exactKey := cache.ExactKey(tenantID, role, cacheScope, queryText)
 
 	// Tier 1: Exact ACL-scoped Redis cache
 	if !bypassCache {
-		if cached, key, hit, err := s.cache.GetExact(r.Context(), tenantID, role, asOf, queryText); err == nil && hit {
+		if cached, key, hit, err := s.cache.GetExact(r.Context(), tenantID, role, cacheScope, queryText); err == nil && hit {
 			totalMS := float64(time.Since(start).Microseconds()) / 1000.0
 			writeSSE(w, flusher, "stage", map[string]any{"stage": "cache", "detail": "EXACT_HIT", "elapsed_ms": totalMS})
 			writeSSE(w, flusher, "token", map[string]string{"delta": cached.Answer})
@@ -217,7 +222,7 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 	if !bypassCache {
 		if embResp, err := s.grpcCli.EmbedText(r.Context(), queryText); err == nil && len(embResp.Embedding) > 0 {
 			queryEmbedding = embResp.Embedding
-			if cached, partKey, sim, hit, serr := s.cache.FindSemanticHit(r.Context(), tenantID, role, asOf, queryEmbedding); serr == nil && hit {
+			if cached, partKey, sim, hit, serr := s.cache.FindSemanticHit(r.Context(), tenantID, role, cacheScope, queryEmbedding); serr == nil && hit {
 				totalMS := float64(time.Since(start).Microseconds()) / 1000.0
 				writeSSE(w, flusher, "stage", map[string]any{"stage": "cache", "detail": fmt.Sprintf("SEMANTIC_HIT (%.4f)", sim), "elapsed_ms": totalMS})
 				writeSSE(w, flusher, "token", map[string]string{"delta": cached.Answer})
@@ -240,7 +245,7 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Cache miss (or bypass): coalesce identical concurrent flights via singleflight.Group
-	coalesceKey := cache.CoalesceKey(tenantID, role, asOf, queryText)
+	coalesceKey := cache.CoalesceKey(tenantID, role, cacheScope, queryText)
 	reqID := uuid.NewString()
 	outcome, coalesced, err := s.coalescer.Do(coalesceKey, func() (*queryOutcome, error) {
 		// Use a detached context bounded by timeout so one disconnecting caller does not kill coalesced peers
@@ -256,6 +261,7 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 			TopK:           topK,
 			AblationMode:   ablationMode,
 			QueryEmbedding: queryEmbedding,
+			RetrievalOnly:  req.RetrievalOnly,
 		})
 		if err != nil {
 			return nil, err
@@ -294,7 +300,7 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 
 		cachedPayload := protoMetadataToCachedPayload(queryText, tenantID, role, asOf, answerBuf.String(), meta)
 		if !bypassCache {
-			if _, err := s.cache.SetExact(ctx, tenantID, role, asOf, queryText, cachedPayload); err != nil {
+			if _, err := s.cache.SetExact(ctx, tenantID, role, cacheScope, queryText, cachedPayload); err != nil {
 				log.Printf("failed to write exact Redis cache key %s: %v", exactKey, err)
 			}
 			vecToStore := queryEmbedding
@@ -304,7 +310,7 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if len(vecToStore) > 0 {
-				if err := s.cache.StoreSemantic(ctx, tenantID, role, asOf, queryText, vecToStore, cachedPayload); err != nil {
+				if err := s.cache.StoreSemantic(ctx, tenantID, role, cacheScope, queryText, vecToStore, cachedPayload); err != nil {
 					log.Printf("failed to write semantic Redis cache partition: %v", err)
 				}
 			}

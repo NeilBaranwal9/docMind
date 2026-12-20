@@ -286,8 +286,49 @@ class RagWorkerServicer(docmind_pb2_grpc.RagWorkerServicer):
             )
             return
 
-        # 6. Grounded streaming synthesis
+        # 6. Grounded streaming synthesis (skipped cleanly when retrieval_only=True)
         citations = build_citations(kept)
+        if request.retrieval_only:
+            summary_msg = f"[retrieval_only] Retrieved {len(citations)} grounded active citation(s); LLM synthesis skipped."
+            yield docmind_pb2.QueryEvent(
+                stage=docmind_pb2.StageUpdate(
+                    stage="retrieve_only",
+                    detail=f"citations={len(citations)} (LLM skipped)",
+                    elapsed_ms=0.0,
+                )
+            )
+            yield docmind_pb2.QueryEvent(token=docmind_pb2.TokenChunk(delta=summary_msg))
+            QUERIES_TOTAL.labels(role=user_role, abstained="false").inc()
+            yield docmind_pb2.QueryEvent(
+                metadata=docmind_pb2.MetadataPayload(
+                    citations=_to_proto_citations(citations),
+                    xray_candidates=xray_protos,
+                    supersession_alert=supersession_proto,
+                    telemetry=docmind_pb2.Telemetry(
+                        embed_ms=embed_ms,
+                        bm25_vector_ms=search_out.search_ms,
+                        rerank_ms=rerank_ms,
+                        llm_ttft_ms=0.0,
+                        llm_total_ms=0.0,
+                        rls_role_enforced=user_role,
+                        rls_allowed_tags=allowed_tags,
+                        total_corpus_chunks=search_out.total_corpus_chunks,
+                        visible_active_chunks=search_out.visible_active_chunks,
+                        superseded_candidates=len(supersession.superseded_xray),
+                        model_name="retrieval_only",
+                    ),
+                    verification=docmind_pb2.Verification(
+                        abstained=False,
+                        abstention_reason="",
+                        faithfulness_score=0.0,
+                        supported_claims=0,
+                        total_claims=0,
+                        top_rerank_score=top_score,
+                    ),
+                )
+            )
+            return
+
         system_prompt, user_prompt = build_grounded_prompts(
             query=query_text,
             user_role=user_role,

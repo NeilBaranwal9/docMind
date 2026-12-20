@@ -20,6 +20,7 @@ message QueryRequest {
   int32 top_k = 6;
   string ablation_mode = 7;        // "full" | "naive_vector" | "hybrid_only"
   repeated float query_embedding = 8; // Optional pre-computed 384-dim vector
+  bool retrieval_only = 9;         // Optional: skip LLM synthesis (for k6 infra benchmarks)
 }
 
 message QueryEvent {

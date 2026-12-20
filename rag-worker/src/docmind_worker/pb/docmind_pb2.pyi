@@ -7,7 +7,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class QueryRequest(_message.Message):
-    __slots__ = ("request_id", "tenant_id", "user_role", "query", "as_of_date", "top_k", "ablation_mode", "query_embedding")
+    __slots__ = ("request_id", "tenant_id", "user_role", "query", "as_of_date", "top_k", "ablation_mode", "query_embedding", "retrieval_only")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     USER_ROLE_FIELD_NUMBER: _ClassVar[int]
@@ -16,6 +16,7 @@ class QueryRequest(_message.Message):
     TOP_K_FIELD_NUMBER: _ClassVar[int]
     ABLATION_MODE_FIELD_NUMBER: _ClassVar[int]
     QUERY_EMBEDDING_FIELD_NUMBER: _ClassVar[int]
+    RETRIEVAL_ONLY_FIELD_NUMBER: _ClassVar[int]
     request_id: str
     tenant_id: str
     user_role: str
@@ -24,7 +25,8 @@ class QueryRequest(_message.Message):
     top_k: int
     ablation_mode: str
     query_embedding: _containers.RepeatedScalarFieldContainer[float]
-    def __init__(self, request_id: _Optional[str] = ..., tenant_id: _Optional[str] = ..., user_role: _Optional[str] = ..., query: _Optional[str] = ..., as_of_date: _Optional[str] = ..., top_k: _Optional[int] = ..., ablation_mode: _Optional[str] = ..., query_embedding: _Optional[_Iterable[float]] = ...) -> None: ...
+    retrieval_only: bool
+    def __init__(self, request_id: _Optional[str] = ..., tenant_id: _Optional[str] = ..., user_role: _Optional[str] = ..., query: _Optional[str] = ..., as_of_date: _Optional[str] = ..., top_k: _Optional[int] = ..., ablation_mode: _Optional[str] = ..., query_embedding: _Optional[_Iterable[float]] = ..., retrieval_only: bool = ...) -> None: ...
 
 class QueryEvent(_message.Message):
     __slots__ = ("stage", "token", "metadata")

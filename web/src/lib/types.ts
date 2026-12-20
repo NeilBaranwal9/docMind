@@ -200,9 +200,14 @@ export interface EvalVersionMetrics {
   recall_at_5: number;
   mrr_at_5: number;
   ndcg_at_5: number;
+  retrieval_fact_coverage?: number;
   faithfulness: number;
+  faithfulness_measured?: boolean;
+  answer_correctness?: number | null;
   abstention_f1: number;
   rbac_leak_rate: number;
+  rbac_leaks?: number;
+  pass_rate?: number;
   avg_latency_ms?: number;
 }
 
@@ -225,6 +230,12 @@ export interface EvalsResponse {
   summary: {
     generated_at?: string;
     dataset_size?: number;
+    answerable_count?: number;
+    rbac_test_count?: number;
+    abstention_test_count?: number;
+    generation_eval_sample_size?: number;
+    llm_provider?: string;
+    llm_model?: string;
     versions?: EvalVersionMetrics[];
   } | null;
   cases: EvalCaseResult[];
@@ -265,14 +276,19 @@ export interface RedisKeyMetadata {
 
 export interface K6ModeMetrics {
   vus: number;
+  total_requests?: number;
   rps: number;
   p50_ms: number;
   p95_ms: number;
   p99_ms: number;
   error_rate: number;
   cache_hit_rate?: number;
+  exact_hits?: number;
+  semantic_hits?: number;
+  cache_misses?: number;
   rls_leak_count: number;
   singleflight_coalesced?: number;
+  benchmark_mode?: string;
 }
 
 export interface K6Summary {

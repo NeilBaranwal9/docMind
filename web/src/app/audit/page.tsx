@@ -182,6 +182,12 @@ export default function AuditPage() {
                       >
                         <div className={`font-semibold uppercase ${col.accent}`}>{col.title}</div>
                         <div className="flex justify-between">
+                          <span className="text-ink-muted">VUs / Reqs:</span>
+                          <span className="tabular-nums">
+                            {col.m ? `${col.m.vus} / ${col.m.total_requests ?? "-"}` : "-"}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
                           <span className="text-ink-muted">RPS:</span>
                           <span className="tabular-nums">{col.m?.rps.toFixed(1) ?? "-"}</span>
                         </div>
@@ -194,11 +200,40 @@ export default function AuditPage() {
                           </span>
                         </div>
                         <div className="flex justify-between">
+                          <span className="text-ink-muted">Cache Hit Rate:</span>
+                          <span className="text-cite tabular-nums">
+                            {col.m?.cache_hit_rate !== undefined
+                              ? `${(col.m.cache_hit_rate * 100).toFixed(1)}%`
+                              : "-"}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-ink-muted">Singleflight:</span>
+                          <span className="tabular-nums">
+                            {col.m?.singleflight_coalesced ?? 0}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-ink-muted">Error Rate:</span>
+                          <span
+                            className={`tabular-nums ${(col.m?.error_rate ?? 0) === 0 ? "text-active" : "text-restricted"}`}
+                          >
+                            {col.m ? `${(col.m.error_rate * 100).toFixed(2)}%` : "-"}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
                           <span className="text-ink-muted">RLS Leaks:</span>
-                          <span className="text-active tabular-nums">
+                          <span
+                            className={`tabular-nums ${(col.m?.rls_leak_count ?? 0) === 0 ? "text-active" : "text-restricted"}`}
+                          >
                             {col.m?.rls_leak_count ?? 0}
                           </span>
                         </div>
+                        {col.m?.benchmark_mode && (
+                          <div className="pt-1.5 border-t border-subtle/60 text-[9.5px] text-ink-muted leading-snug">
+                            {col.m.benchmark_mode}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

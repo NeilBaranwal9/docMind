@@ -1,0 +1,35 @@
+{
+  "generated_at": "2026-12-20T14:39:45.207382+00:00",
+  "cache_off": {
+    "vus": 50,
+    "total_requests": 25,
+    "rps": 0.38,
+    "p50_ms": 24782.06,
+    "p95_ms": 61023.67,
+    "p99_ms": 61273.2,
+    "error_rate": 0.2273,
+    "cache_hit_rate": 0.0,
+    "exact_hits": 0,
+    "semantic_hits": 0,
+    "cache_misses": 17,
+    "singleflight_coalesced": 11,
+    "rls_leak_count": 0,
+    "benchmark_mode": "retrieval_only=true, bypass_cache=true (60s, Zipf 75/25, RATE_LIMIT_RPS=1000, cold single worker)"
+  },
+  "cache_on": {
+    "vus": 50,
+    "total_requests": 6583,
+    "rps": 103.66,
+    "p50_ms": 17.13,
+    "p95_ms": 1592.31,
+    "p99_ms": 2822.88,
+    "error_rate": 0.0,
+    "cache_hit_rate": 0.9957,
+    "exact_hits": 5017,
+    "semantic_hits": 1538,
+    "cache_misses": 28,
+    "singleflight_coalesced": 0,
+    "rls_leak_count": 0,
+    "benchmark_mode": "retrieval_only=true, bypass_cache=false (60s, Zipf 75/25, RATE_LIMIT_RPS=1000, warm steady-state)"
+  }
+}

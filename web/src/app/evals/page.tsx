@@ -73,7 +73,7 @@ export default function EvalLabPage() {
         "Recall@5": Number((v.recall_at_5 * 100).toFixed(1)),
         "MRR@5": Number((v.mrr_at_5 * 100).toFixed(1)),
         "NDCG@5": Number((v.ndcg_at_5 * 100).toFixed(1)),
-        Faithfulness: Number((v.faithfulness * 100).toFixed(1)),
+        "Fact Cov": Number(((v.retrieval_fact_coverage ?? 0) * 100).toFixed(1)),
         "Abstention F1": Number((v.abstention_f1 * 100).toFixed(1)),
       })),
     [versions],
@@ -164,7 +164,12 @@ export default function EvalLabPage() {
               { label: "Recall@5", v1: v1?.recall_at_5, v4: v4?.recall_at_5, isPct: true },
               { label: "MRR@5", v1: v1?.mrr_at_5, v4: v4?.mrr_at_5, isPct: true },
               { label: "NDCG@5", v1: v1?.ndcg_at_5, v4: v4?.ndcg_at_5, isPct: true },
-              { label: "Faithfulness", v1: v1?.faithfulness, v4: v4?.faithfulness, isPct: true },
+              {
+                label: "Faithfulness",
+                v1: v1?.faithfulness_measured === false ? undefined : v1?.faithfulness,
+                v4: v4?.faithfulness_measured === false ? undefined : v4?.faithfulness,
+                isPct: true,
+              },
               { label: "Abstention F1", v1: v1?.abstention_f1, v4: v4?.abstention_f1, isPct: true },
               {
                 label: "RBAC Leak Rate",
@@ -229,10 +234,62 @@ export default function EvalLabPage() {
                   <Legend wrapperStyle={{ fontSize: "11px" }} />
                   <Bar dataKey="Recall@5" fill="#38BDF8" />
                   <Bar dataKey="MRR@5" fill="#10B981" />
-                  <Bar dataKey="Faithfulness" fill="#F59E0B" />
+                  <Bar dataKey="Fact Cov" fill="#F59E0B" />
                   <Bar dataKey="Abstention F1" fill="#94A3B8" />
                 </BarChart>
               </ResponsiveContainer>
+            </div>
+            <div className="mt-3 overflow-x-auto border-t border-subtle pt-3">
+              <table className="w-full text-left border-collapse font-mono text-[11px]">
+                <thead>
+                  <tr className="border-b border-subtle text-[10px] uppercase text-ink-muted">
+                    <th className="py-1.5 px-2">Ver</th>
+                    <th className="py-1.5 px-2">Pipeline Configuration</th>
+                    <th className="py-1.5 px-2 text-right">R@5</th>
+                    <th className="py-1.5 px-2 text-right">MRR@5</th>
+                    <th className="py-1.5 px-2 text-right">NDCG@5</th>
+                    <th className="py-1.5 px-2 text-right">Abst F1</th>
+                    <th className="py-1.5 px-2 text-right">RBAC Leak</th>
+                    <th className="py-1.5 px-2 text-right">Faithful</th>
+                    <th className="py-1.5 px-2 text-right">Ans Corr</th>
+                    <th className="py-1.5 px-2 text-right">Ret (ms)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {versions.map((v) => (
+                    <tr key={v.version} className="border-b border-subtle/50 last:border-b-0">
+                      <td className="py-1.5 px-2 font-semibold text-cite">{v.version}</td>
+                      <td className="py-1.5 px-2 font-sans text-[11.5px] text-ink-secondary">{v.label}</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums">{(v.recall_at_5 * 100).toFixed(1)}%</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums">{(v.mrr_at_5 * 100).toFixed(1)}%</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums">{(v.ndcg_at_5 * 100).toFixed(1)}%</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums">{(v.abstention_f1 * 100).toFixed(1)}%</td>
+                      <td className={`py-1.5 px-2 text-right tabular-nums ${v.rbac_leak_rate === 0 ? "text-active" : "text-restricted"}`}>
+                        {(v.rbac_leak_rate * 100).toFixed(1)}%
+                      </td>
+                      <td className="py-1.5 px-2 text-right tabular-nums text-ink-secondary">
+                        {v.faithfulness_measured === false ? "N/A" : `${(v.faithfulness * 100).toFixed(1)}%`}
+                      </td>
+                      <td className="py-1.5 px-2 text-right tabular-nums text-ink-secondary">
+                        {v.answer_correctness === null || v.answer_correctness === undefined
+                          ? "N/A"
+                          : `${(v.answer_correctness * 100).toFixed(1)}%`}
+                      </td>
+                      <td className="py-1.5 px-2 text-right tabular-nums text-ink-muted">
+                        {v.avg_latency_ms?.toFixed(1) ?? "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {data?.summary?.generation_eval_sample_size !== undefined && (
+                <p className="mt-2 font-mono text-[10px] text-ink-muted">
+                  Retrieval/RLS/Abstention evaluated across all {data.summary.dataset_size ?? 100} questions.
+                  Live LLM Faithfulness &amp; Answer Correctness measured on stratified{" "}
+                  {data.summary.generation_eval_sample_size}-question sample (v1 vs v4, provider:{" "}
+                  {data.summary.llm_provider ?? "local"} / {data.summary.llm_model ?? "-"}).
+                </p>
+              )}
             </div>
           </section>
 
