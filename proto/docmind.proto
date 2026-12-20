@@ -1,0 +1,186 @@
+syntax = "proto3";
+
+package docmind.v1;
+
+option go_package = "github.com/meridian/docmind/gateway/internal/pb;pb";
+
+service RagWorker {
+  rpc QueryStream(QueryRequest) returns (stream QueryEvent);
+  rpc EmbedText(EmbedRequest) returns (EmbedResponse);
+  rpc IngestDocument(IngestRequest) returns (IngestResponse);
+  rpc ComputePolicyDiff(DiffRequest) returns (DiffResponse);
+}
+
+message QueryRequest {
+  string request_id = 1;
+  string tenant_id = 2;
+  string user_role = 3;
+  string query = 4;
+  string as_of_date = 5;           // YYYY-MM-DD
+  int32 top_k = 6;
+  string ablation_mode = 7;        // "full" | "naive_vector" | "hybrid_only"
+  repeated float query_embedding = 8; // Optional pre-computed 384-dim vector
+}
+
+message QueryEvent {
+  oneof event {
+    StageUpdate stage = 1;
+    TokenChunk token = 2;
+    MetadataPayload metadata = 3;
+  }
+}
+
+message StageUpdate {
+  string stage = 1;                // "embed" | "retrieve" | "rerank" | "synthesize" | "verify" | "abstain"
+  string detail = 2;
+  double elapsed_ms = 3;
+}
+
+message TokenChunk {
+  string delta = 1;
+}
+
+message Citation {
+  int32 index = 1;
+  string chunk_id = 2;
+  string document_id = 3;
+  string doc_code = 4;
+  string title = 5;
+  string version = 6;
+  int32 page_number = 7;
+  string section_header = 8;
+  string excerpt = 9;
+  string bbox_json = 10;           // {"x0","y0","x1","y1","page_width","page_height"}
+  string effective_from = 11;
+  string effective_to = 12;        // Empty string when active indefinitely (NULL in DB)
+  repeated string access_roles = 13;
+  string content_type = 14;        // "paragraph" | "table" | "clause"
+}
+
+message XRayCandidate {
+  string chunk_id = 1;
+  string document_id = 2;
+  string doc_code = 3;
+  string version = 4;
+  string section_header = 5;
+  int32 page_number = 6;
+  string bbox_json = 7;
+  optional int32 bm25_rank = 8;
+  optional int32 vector_rank = 9;
+  double vector_sim = 10;
+  double bm25_score = 11;
+  double rrf_score = 12;
+  double rerank_score = 13;
+  string status = 14;              // "KEPT" | "DROPPED_RERANK" | "SUPERSEDED"
+}
+
+message SupersessionAlert {
+  bool detected = 1;
+  string old_doc_id = 2;
+  string old_doc_code = 3;
+  string old_version = 4;
+  string old_effective_range = 5;
+  string old_excerpt = 6;
+  string new_doc_id = 7;
+  string new_doc_code = 8;
+  string new_version = 9;
+  string new_effective_range = 10;
+  string new_excerpt = 11;
+  repeated string diff_lines = 12;
+}
+
+message Telemetry {
+  double embed_ms = 1;
+  double bm25_vector_ms = 2;
+  double rerank_ms = 3;
+  double llm_ttft_ms = 4;
+  double llm_total_ms = 5;
+  string rls_role_enforced = 6;
+  repeated string rls_allowed_tags = 7;
+  int32 total_corpus_chunks = 8;
+  int32 visible_active_chunks = 9;
+  int32 superseded_candidates = 10;
+  string model_name = 11;
+}
+
+message Verification {
+  bool abstained = 1;
+  string abstention_reason = 2;
+  double faithfulness_score = 3;
+  int32 supported_claims = 4;
+  int32 total_claims = 5;
+  double top_rerank_score = 6;
+}
+
+message MetadataPayload {
+  repeated Citation citations = 1;
+  repeated XRayCandidate xray_candidates = 2;
+  SupersessionAlert supersession_alert = 3;
+  Telemetry telemetry = 4;
+  Verification verification = 5;
+}
+
+message EmbedRequest {
+  string text = 1;
+}
+
+message EmbedResponse {
+  repeated float embedding = 1;
+  int32 dimension = 2;
+  double embed_ms = 3;
+  string model = 4;
+}
+
+message IngestRequest {
+  string tenant_id = 1;
+  string doc_code = 2;
+  string version = 3;
+  string title = 4;
+  string category = 5;
+  repeated string access_roles = 6;
+  string effective_from = 7;       // YYYY-MM-DD
+  string effective_to = 8;         // Optional YYYY-MM-DD; empty for NULL
+  string supersedes_doc_id = 9;    // Optional UUID string
+  string filename = 10;
+  string storage_path = 11;        // Optional server-visible path
+  bytes pdf_bytes = 12;            // Raw PDF payload when uploaded via API
+}
+
+message IngestResponse {
+  string document_id = 1;
+  string doc_code = 2;
+  string version = 3;
+  int32 page_count = 4;
+  int32 chunk_count = 5;
+  string status = 6;               // "INGESTED" | "UPDATED" | "FAILED"
+  string error_message = 7;
+}
+
+message DiffRequest {
+  string tenant_id = 1;
+  string user_role = 2;
+  string old_doc_id = 3;
+  string new_doc_id = 4;
+}
+
+message DiffLine {
+  string kind = 1;                 // "context" | "removed" | "added" | "header"
+  string text = 2;
+  optional int32 old_line = 3;
+  optional int32 new_line = 4;
+}
+
+message DiffResponse {
+  string old_doc_id = 1;
+  string old_doc_code = 2;
+  string old_version = 3;
+  string old_title = 4;
+  string old_effective_range = 5;
+  string new_doc_id = 6;
+  string new_doc_code = 7;
+  string new_version = 8;
+  string new_title = 9;
+  string new_effective_range = 10;
+  repeated DiffLine diff_lines = 11;
+  string unified_diff = 12;
+}

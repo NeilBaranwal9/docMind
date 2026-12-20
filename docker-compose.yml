@@ -1,0 +1,157 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: docmind-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-docmind}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docmind_admin_local_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - docmind_pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-docmind}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: docmind-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - docmind_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  rag-worker:
+    build:
+      context: ./rag-worker
+      dockerfile: Dockerfile
+    container_name: docmind-rag-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TENANT_ID: ${TENANT_ID:-meridian}
+      DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-docmind_admin_local_dev}@postgres:5432/${POSTGRES_DB:-docmind}
+      DATABASE_APP_URL: postgresql://${DOCMIND_APP_USER:-docmind_app}:${DOCMIND_APP_PASSWORD:-docmind_app_local_dev}@postgres:5432/${POSTGRES_DB:-docmind}
+      RAG_WORKER_GRPC_PORT: 50051
+      RAG_WORKER_HTTP_PORT: 8001
+      CORPUS_DIR: /data/corpus/pdfs
+      CORPUS_MANIFEST_PATH: /data/corpus/manifest.json
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-384}
+      RERANKER_BACKEND: ${RERANKER_BACKEND:-onnx}
+      RERANKER_ONNX_MODEL: ${RERANKER_ONNX_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      RERANKER_MODEL: ${RERANKER_MODEL:-BAAI/bge-reranker-base}
+      RERANKER_LORA_PATH: ${RERANKER_LORA_PATH:-}
+      RERANKER_MAX_CANDIDATES: ${RERANKER_MAX_CANDIDATES:-15}
+      ABSTENTION_THRESHOLD: ${ABSTENTION_THRESHOLD:-0.25}
+      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+      LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${RAG_WORKER_GRPC_PORT:-50051}:50051"
+      - "${RAG_WORKER_HTTP_PORT:-8001}:8001"
+    volumes:
+      - ./corpus:/data/corpus
+      - ./evals:/data/evals:ro
+      - docmind_hf_cache:/root/.cache/huggingface
+      - docmind_fastembed_cache:/root/.cache/fastembed
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: docmind-gateway
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rag-worker:
+        condition: service_healthy
+    environment:
+      PORT: 8080
+      TENANT_ID: ${TENANT_ID:-meridian}
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-use-at-least-32-random-bytes}
+      JWT_ISSUER: ${JWT_ISSUER:-docmind-gateway}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-86400}
+      DATABASE_APP_URL: postgresql://${DOCMIND_APP_USER:-docmind_app}:${DOCMIND_APP_PASSWORD:-docmind_app_local_dev}@postgres:5432/${POSTGRES_DB:-docmind}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_EXACT_TTL_SECONDS: ${CACHE_EXACT_TTL_SECONDS:-3600}
+      CACHE_SEMANTIC_THRESHOLD: ${CACHE_SEMANTIC_THRESHOLD:-0.96}
+      CACHE_SEMANTIC_MAX_ENTRIES: ${CACHE_SEMANTIC_MAX_ENTRIES:-200}
+      RAG_WORKER_GRPC_ADDR: rag-worker:50051
+      RAG_WORKER_HTTP_ADDR: http://rag-worker:8001
+      CORPUS_DIR: /data/corpus/pdfs
+      EVALS_RESULTS_DIR: /data/evals/results
+      LOADTEST_RESULTS_DIR: /data/loadtest/results
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-50}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-100}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - ./corpus/pdfs:/data/corpus/pdfs
+      - ./evals/results:/data/evals/results:ro
+      - ./loadtest/results:/data/loadtest/results:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: docmind-web
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8080}
+      INTERNAL_GATEWAY_URL: http://gateway:8080
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  docmind_pgdata:
+  docmind_redisdata:
+  docmind_hf_cache:
+  docmind_fastembed_cache:
