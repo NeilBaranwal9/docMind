@@ -42,6 +42,7 @@ verify_gate*.py
 # Local tooling / OS / IDE
 .claude/
 .repowise/
+.github/copilot-instructions.md
 .DS_Store
 Thumbs.db
 .vscode/

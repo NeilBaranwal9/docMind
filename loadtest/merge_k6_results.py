@@ -77,12 +77,12 @@ def main() -> None:
         "cache_off": _summarize(
             off_raw,
             vus=50,
-            mode_label="retrieval_only=true, bypass_cache=true (Zipf 75/25, RATE_LIMIT_RPS=1000)",
+            mode_label="retrieval_only=true, bypass_cache=true (60s, 70/30 real paraphrases, RATE_LIMIT_RPS=1000)",
         ),
         "cache_on": _summarize(
             on_raw,
             vus=50,
-            mode_label="retrieval_only=true, bypass_cache=false (Zipf 75/25, RATE_LIMIT_RPS=1000)",
+            mode_label="retrieval_only=true, bypass_cache=false (60s, 70/30 real paraphrases, RATE_LIMIT_RPS=1000)",
         ),
     }
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

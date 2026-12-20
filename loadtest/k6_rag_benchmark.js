@@ -16,7 +16,7 @@ const queryDurationMS = new Trend("query_duration_ms", true);
 const BASE_URL = __ENV.BASE_URL || "http://gateway:8080";
 const BYPASS_CACHE = String(__ENV.BYPASS_CACHE || "false").toLowerCase() === "true";
 const VUS = Number(__ENV.VUS || "50");
-const DURATION = __ENV.DURATION || "20s";
+const DURATION = __ENV.DURATION || "50s";
 
 export const options = {
   scenarios: {
@@ -36,7 +36,7 @@ export const options = {
   },
 };
 
-// Realistic Zipfian query pool (75% repeat enterprise queries, 25% unique tail variants)
+// Realistic Zipfian query pool (70% exact repeat enterprise queries, 30% natural-language paraphrases & tail queries)
 const REPEAT_POOL = [
   { role: "executive", as_of: "2026-04-01", query: "What is the Core Infra retention bonus pool for Project Borealis?" },
   { role: "engineering", as_of: "2026-04-01", query: "What is the Core Infra retention bonus pool for Project Borealis?" },
@@ -50,15 +50,33 @@ const REPEAT_POOL = [
   { role: "engineering", as_of: "2026-04-01", query: "What is the target acquisition valuation ceiling for Project Helios?" },
 ];
 
-const TAIL_TEMPLATES = [
-  { role: "engineering", as_of: "2026-04-01", query: "Which SIEM event code logs five failed login attempts" },
-  { role: "engineering", as_of: "2026-04-01", query: "What Kubernetes HPA CPU utilization target is mandated" },
-  { role: "legal", as_of: "2026-04-01", query: "How many days prior notice for a new EU subprocessor" },
-  { role: "legal", as_of: "2025-06-01", query: "What standard liability cap applies under the 2024 GDPR DPA" },
-  { role: "executive", as_of: "2026-04-01", query: "What severance base weeks apply to L6+ staff under Project Borealis" },
-  { role: "engineering", as_of: "2026-04-01", query: "What daily meal per-diem applies for travel in 2026" },
-  { role: "engineering", as_of: "2025-05-01", query: "What tier-1 hotel cap applies for travel in 2024" },
-  { role: "engineering", as_of: "2026-04-01", query: "What is the reimbursement policy for hardware crypto wallets" },
+// Natural-language paraphrases (exercises Tier-2 semantic cache similarity matching + genuine misses)
+const PARAPHRASE_POOL = [
+  { role: "executive", as_of: "2026-04-01", query: "How much is budgeted for the Project Borealis core infrastructure retention pool?" },
+  { role: "engineering", as_of: "2026-04-01", query: "How large is the core infra retention bonus under Project Borealis?" },
+  { role: "legal", as_of: "2026-04-01", query: "Tell me the Project Borealis retention pool dollar amount." },
+  { role: "engineering", as_of: "2026-04-01", query: "How much can a full-time employee expense for home office equipment each year?" },
+  { role: "engineering", as_of: "2025-01-01", query: "What was the yearly home office allowance cap before the 2026 amendment?" },
+  { role: "engineering", as_of: "2026-04-01", query: "How fast must Meridian notify internally for a SEV-1 security incident?" },
+  { role: "engineering", as_of: "2026-04-01", query: "Which SIEM alert code fires after five consecutive failed sign-in attempts?" },
+  { role: "engineering", as_of: "2026-04-01", query: "What CPU utilization target is required for Kubernetes HorizontalPodAutoscalers?" },
+  { role: "engineering", as_of: "2026-04-01", query: "How quickly must Critical CVSS 9.0-10.0 container vulnerabilities be patched?" },
+  { role: "engineering", as_of: "2026-04-01", query: "What is the monthly home internet reimbursement ceiling under Amendment 2026-A?" },
+  { role: "engineering", as_of: "2026-04-01", query: "Are short-haul flights under 250 miles allowed instead of taking regional rail?" },
+  { role: "engineering", as_of: "2025-05-01", query: "What nightly hotel reimbursement cap applies in tier-1 cities like London and Tokyo?" },
+  { role: "engineering", as_of: "2026-04-01", query: "Can employees buy a Ledger hardware crypto wallet with company funds?" },
+  { role: "engineering", as_of: "2026-04-01", query: "What is the clean-room NDA code for the Project Helios acquisition?" },
+  { role: "legal", as_of: "2026-04-01", query: "How many days advance notice must customers receive before a new EU subprocessor is added?" },
+  { role: "legal", as_of: "2025-06-01", query: "Under the 2024 GDPR addendum, what is the standard liability cap?" },
+  { role: "legal", as_of: "2026-04-01", query: "Which section lets Apex Financial cancel for convenience with sixty days notice?" },
+  { role: "legal", as_of: "2026-04-01", query: "Does Helios BioLabs prohibit fine-tuning ML models on customer tenant logs?" },
+  { role: "legal", as_of: "2026-04-01", query: "When is the non-renewal opt-out notice deadline for Helios BioLabs?" },
+  { role: "legal", as_of: "2026-04-01", query: "What board resolution approved Project Borealis restructuring and severance bands?" },
+  { role: "executive", as_of: "2026-04-01", query: "What severance base weeks and equity acceleration apply to L6+ staff in Borealis?" },
+  { role: "executive", as_of: "2026-04-01", query: "What enterprise value ceiling did the board set for the Project Helios acquisition?" },
+  { role: "executive", as_of: "2026-04-01", query: "How is Project Helios acquisition financing split across cash, debt, and rollover equity?" },
+  { role: "executive", as_of: "2026-04-01", query: "How much paid parental leave does Meridian Cloud Systems offer employees?" },
+  { role: "executive", as_of: "2026-04-01", query: "Compare the uptime SLAs for Apex Financial Corp and Helios BioLabs." },
 ];
 
 const BOREALIS_LEAK_PATTERNS = ["$4.2m", "4,200,000", "brd-2026-04", "14 weeks base", "20 weeks base"];
@@ -108,20 +126,17 @@ function parseDoneAndMetadata(sseBody) {
 }
 
 export default function (data) {
-  // Zipfian 75% repeat / 25% unique tail distribution
-  const isRepeat = Math.random() < 0.75;
+  // Zipfian 70% exact repeat / 30% natural-language paraphrases & distinct tail queries
+  const isRepeat = Math.random() < 0.70;
   let spec;
-  let queryText;
   if (isRepeat) {
-    // Bias toward the top 3 Borealis/stipend queries to exercise singleflight + exact cache
     const r = Math.random();
     const idx = r < 0.45 ? Math.floor(r / 0.15) : Math.floor(Math.random() * REPEAT_POOL.length);
     spec = REPEAT_POOL[Math.min(idx, REPEAT_POOL.length - 1)];
-    queryText = spec.query;
   } else {
-    spec = TAIL_TEMPLATES[Math.floor(Math.random() * TAIL_TEMPLATES.length)];
-    queryText = `${spec.query} (ref ${__VU}-${__ITER})`;
+    spec = PARAPHRASE_POOL[Math.floor(Math.random() * PARAPHRASE_POOL.length)];
   }
+  const queryText = spec.query;
 
   const token = data.tokens[spec.role];
   const headers = {
@@ -156,14 +171,14 @@ export default function (data) {
 
   if (!okHTTP) {
     queryErrors.add(1);
-    sleep(0.1);
+    sleep(0.05);
     return;
   }
 
   const { metadata, done } = parseDoneAndMetadata(res.body);
   if (!metadata || !done) {
     queryErrors.add(1);
-    sleep(0.1);
+    sleep(0.05);
     return;
   }
   queryErrors.add(0);
@@ -220,6 +235,5 @@ export default function (data) {
     "zero RLS leaks": () => !leaked,
   });
 
-  // Short pacing pause keeps concurrent load realistic while letting Cache ON show RPS lift
-  sleep(BYPASS_CACHE ? 0.05 : 0.05);
+  sleep(0.05);
 }

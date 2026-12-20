@@ -261,7 +261,25 @@ class IngestionPipeline:
             status=status,
         )
 
-    def ingest_corpus_from_manifest(self, manifest_path: Path, pdf_dir: Path | None = None) -> list[IngestResult]:
+    def _document_is_ingested(self, tenant_id: str, doc_code: str, version: str) -> bool:
+        with self._db.admin_transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT (SELECT count(*)::int FROM chunks c WHERE c.document_id = d.id) AS chunk_count
+                FROM documents d
+                WHERE d.tenant_id = %s AND d.doc_code = %s AND d.version = %s
+                """,
+                (tenant_id, doc_code, version),
+            ).fetchone()
+        return bool(row and int(row["chunk_count"]) > 0)
+
+    def ingest_corpus_from_manifest(
+        self,
+        manifest_path: Path,
+        pdf_dir: Path | None = None,
+        *,
+        skip_existing: bool = False,
+    ) -> list[IngestResult]:
         """Ingest all documents from manifest.json in supersession-safe topological order."""
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
         docs: list[dict[str, Any]] = list(raw["documents"])
@@ -279,11 +297,30 @@ class IngestionPipeline:
             pdf_path = base_dir / filename
             if not pdf_path.exists():
                 raise FileNotFoundError(f"Corpus PDF missing: {pdf_path}")
+            tenant_id = str(entry.get("tenant_id", tenant_default))
+            doc_code = str(entry["doc_code"])
+            version = str(entry["version"])
+            if skip_existing and self._document_is_ingested(tenant_id, doc_code, version):
+                logger.info("SKIPPED %s %s (already ingested with chunks)", doc_code, version)
+                results.append(
+                    IngestResult(
+                        document_id="EXISTING",
+                        doc_code=doc_code,
+                        version=version,
+                        page_count=int(entry.get("page_count", 0)),
+                        chunk_count=0,
+                        table_chunk_count=0,
+                        parser_backend="skipped",
+                        supersedes_doc_id=None,
+                        status="SKIPPED",
+                    )
+                )
+                continue
             rel_storage = f"corpus/pdfs/{filename}"
             res = self.ingest_document(
-                tenant_id=str(entry.get("tenant_id", tenant_default)),
-                doc_code=str(entry["doc_code"]),
-                version=str(entry["version"]),
+                tenant_id=tenant_id,
+                doc_code=doc_code,
+                version=version,
                 title=str(entry["title"]),
                 category=str(entry["category"]),
                 access_roles=[str(r) for r in entry["access_roles"]],
@@ -303,6 +340,7 @@ def cli_main() -> None:
     parser = argparse.ArgumentParser(description="Ingest DocMind compliance corpus PDFs into Postgres + pgvector.")
     parser.add_argument("--manifest", type=Path, default=None, help="Path to corpus manifest.json")
     parser.add_argument("--pdf-dir", type=Path, default=None, help="Directory holding corpus PDFs")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip documents already ingested with chunks (idempotent startup seeder)")
     args = parser.parse_args()
 
     settings = get_settings()
@@ -314,7 +352,11 @@ def cli_main() -> None:
     try:
         embedder = create_embedder(settings)
         pipeline = IngestionPipeline(db, embedder, settings)
-        results = pipeline.ingest_corpus_from_manifest(manifest_path, pdf_dir=args.pdf_dir)
+        results = pipeline.ingest_corpus_from_manifest(
+            manifest_path,
+            pdf_dir=args.pdf_dir,
+            skip_existing=bool(args.skip_existing),
+        )
 
         print(f"{'DOC CODE':18s} {'VER':4s} {'PAGES':5s} {'CHUNKS':6s} {'TABLES':6s} {'BACKEND':16s} {'SUPERSEDES':36s} {'STATUS'}")
         print("-" * 108)
