@@ -1,0 +1,106 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #0A0C0F;
+  --bg-surface: #11141A;
+  --bg-elevated: #181C24;
+  --border-subtle: #232A36;
+  --border-strong: #323C4D;
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+  --accent-cite: #38BDF8;
+  --status-active: #10B981;
+  --status-superseded: #F59E0B;
+  --status-restricted: #EF4444;
+  --paper-frame: #07090C;
+  --paper-surface: #FFFFFF;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Crisp technical scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.bbox-highlight {
+  position: absolute;
+  border: 2px solid var(--accent-cite);
+  background-color: rgba(56, 189, 248, 0.18);
+  border-radius: 2px;
+  pointer-events: none;
+  transition: all 180ms ease-out;
+  box-shadow: 0 0 0 1px rgba(10, 12, 15, 0.35);
+}
+
+.prose-brief p {
+  margin: 0.45rem 0;
+  line-height: 1.6;
+}
+
+.prose-brief ul,
+.prose-brief ol {
+  margin: 0.45rem 0;
+  padding-left: 1.2rem;
+}
+
+.prose-brief li {
+  margin: 0.25rem 0;
+  line-height: 1.55;
+}
+
+.prose-brief table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.65rem 0;
+  font-size: 0.8125rem;
+}
+
+.prose-brief th {
+  text-align: left;
+  padding: 0.45rem 0.6rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prose-brief td {
+  padding: 0.42rem 0.6rem;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
