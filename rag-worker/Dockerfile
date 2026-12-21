@@ -23,7 +23,7 @@ COPY pyproject.toml ./
 RUN mkdir -p src/docmind_worker \
     && printf "" > src/docmind_worker/__init__.py \
     && pip install --upgrade pip \
-    && pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4.0,<3.0.0" \
+    && pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4.0,<3.0.0" "torchvision>=0.19.0,<1.0.0" \
     && pip install . \
     && rm -rf src
 

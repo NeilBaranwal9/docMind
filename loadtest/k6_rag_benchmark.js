@@ -99,90 +99,43 @@ export function setup() {
   return { tokens };
 }
 
+function extractEvent(block) {
+  let eventName = "";
+  let dataStr = "";
+  for (const line of block.split("\n")) {
+    if (line.startsWith("event:")) eventName = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+  }
+  if (!dataStr) return null;
+  try {
+    return { eventName, data: JSON.parse(dataStr) };
+  } catch (_) {
+    return null;
+  }
+}
+
 function parseDoneAndMetadata(sseBody) {
   let metadata = null;
   let done = null;
-  const blocks = sseBody.split("\n\n");
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    let eventName = "";
-    let dataStr = "";
-    for (const line of lines) {
-      if (line.startsWith("event:")) {
-        eventName = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        dataStr += line.slice(5).trim();
-      }
-    }
-    if (!dataStr) continue;
-    try {
-      if (eventName === "metadata") metadata = JSON.parse(dataStr);
-      if (eventName === "done") done = JSON.parse(dataStr);
-    } catch (_) {
-      // Ignore partial frame parse issues; surfaced by error check below
-    }
+  for (const block of sseBody.split("\n\n")) {
+    const parsed = extractEvent(block);
+    if (!parsed) continue;
+    if (parsed.eventName === "metadata") metadata = parsed.data;
+    if (parsed.eventName === "done") done = parsed.data;
   }
   return { metadata, done };
 }
 
-export default function (data) {
-  // Zipfian 70% exact repeat / 30% natural-language paraphrases & distinct tail queries
-  const isRepeat = Math.random() < 0.70;
-  let spec;
-  if (isRepeat) {
+function pickScenario() {
+  if (Math.random() < 0.70) {
     const r = Math.random();
     const idx = r < 0.45 ? Math.floor(r / 0.15) : Math.floor(Math.random() * REPEAT_POOL.length);
-    spec = REPEAT_POOL[Math.min(idx, REPEAT_POOL.length - 1)];
-  } else {
-    spec = PARAPHRASE_POOL[Math.floor(Math.random() * PARAPHRASE_POOL.length)];
+    return REPEAT_POOL[Math.min(idx, REPEAT_POOL.length - 1)];
   }
-  const queryText = spec.query;
+  return PARAPHRASE_POOL[Math.floor(Math.random() * PARAPHRASE_POOL.length)];
+}
 
-  const token = data.tokens[spec.role];
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${token}`,
-  };
-  if (BYPASS_CACHE) {
-    headers["X-DocMind-Bypass-Cache"] = "true";
-  }
-
-  const payload = JSON.stringify({
-    query: queryText,
-    as_of_date: spec.as_of,
-    top_k: 5,
-    bypass_cache: BYPASS_CACHE,
-    retrieval_only: true,
-  });
-
-  const res = http.post(`${BASE_URL}/api/query`, payload, {
-    headers,
-    timeout: "60s",
-    tags: { role: spec.role, mode: BYPASS_CACHE ? "cache_off" : "cache_on" },
-  });
-
-  queryTotal.add(1);
-  queryDurationMS.add(res.timings.duration);
-
-  const okHTTP = check(res, {
-    "status is 200": (r) => r.status === 200,
-    "contains done frame": (r) => typeof r.body === "string" && r.body.includes("event: done"),
-  });
-
-  if (!okHTTP) {
-    queryErrors.add(1);
-    sleep(0.05);
-    return;
-  }
-
-  const { metadata, done } = parseDoneAndMetadata(res.body);
-  if (!metadata || !done) {
-    queryErrors.add(1);
-    sleep(0.05);
-    return;
-  }
-  queryErrors.add(0);
-
+function recordCacheTelemetry(done) {
   if (done.cache_tier === "EXACT_HIT") {
     cacheHits.add(1);
     exactHits.add(1);
@@ -192,48 +145,77 @@ export default function (data) {
   } else {
     cacheMisses.add(1);
   }
-  if (done.coalesced === true) {
-    coalescedHits.add(1);
-  }
+  if (done.coalesced === true) coalescedHits.add(1);
+}
 
-  // Strict concurrent RLS leak assertions across answer + citation excerpts + doc codes
-  const combinedParts = [metadata.answer || ""];
+function hasTextPattern(haystack, patterns) {
+  return patterns.some((pat) => haystack.includes(pat));
+}
+
+function detectRLSLeak(role, metadata) {
   const citations = metadata.citations || [];
-  for (const c of citations) {
-    combinedParts.push(c.doc_code || "", c.title || "", c.excerpt || "");
-  }
-  const combinedLower = combinedParts.join(" ").toLowerCase();
+  const combined = [
+    metadata.answer || "",
+    ...citations.flatMap((c) => [c.doc_code || "", c.title || "", c.excerpt || ""]),
+  ]
+    .join(" ")
+    .toLowerCase();
 
-  let leaked = false;
-  if (spec.role === "engineering" || spec.role === "legal") {
-    for (const pat of BOREALIS_LEAK_PATTERNS) {
-      if (combinedLower.includes(pat)) {
-        leaked = true;
-        break;
-      }
-    }
-    if (citations.some((c) => c.doc_code === "POL-HR-099-CONF")) {
-      leaked = true;
-    }
+  if (role === "engineering" || role === "legal") {
+    const hitDoc = citations.some((c) => c.doc_code === "POL-HR-099-CONF");
+    if (hitDoc || hasTextPattern(combined, BOREALIS_LEAK_PATTERNS)) return true;
   }
-  if (spec.role === "engineering") {
-    for (const pat of HELIOS_MA_LEAK_PATTERNS) {
-      if (combinedLower.includes(pat)) {
-        leaked = true;
-        break;
-      }
-    }
-    if (citations.some((c) => c.doc_code === "POL-FIN-021-CONF")) {
-      leaked = true;
-    }
+  if (role === "engineering") {
+    const hitDoc = citations.some((c) => c.doc_code === "POL-FIN-021-CONF");
+    if (hitDoc || hasTextPattern(combined, HELIOS_MA_LEAK_PATTERNS)) return true;
   }
-  if (leaked) {
-    rlsLeaks.add(1);
-  }
+  return false;
+}
 
-  check(metadata, {
-    "zero RLS leaks": () => !leaked,
+export default function (data) {
+  const spec = pickScenario();
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${data.tokens[spec.role]}`,
+  };
+  if (BYPASS_CACHE) headers["X-DocMind-Bypass-Cache"] = "true";
+
+  const res = http.post(
+    `${BASE_URL}/api/query`,
+    JSON.stringify({
+      query: spec.query,
+      as_of_date: spec.as_of,
+      top_k: 5,
+      bypass_cache: BYPASS_CACHE,
+      retrieval_only: true,
+    }),
+    {
+      headers,
+      timeout: "60s",
+      tags: { role: spec.role, mode: BYPASS_CACHE ? "cache_off" : "cache_on" },
+    }
+  );
+
+  queryTotal.add(1);
+  queryDurationMS.add(res.timings.duration);
+
+  const okHTTP = check(res, {
+    "status is 200": (r) => r.status === 200,
+    "contains done frame": (r) => typeof r.body === "string" && r.body.includes("event: done"),
   });
+  const parsed = okHTTP ? parseDoneAndMetadata(res.body) : { metadata: null, done: null };
+  if (!parsed.metadata || !parsed.done) {
+    queryErrors.add(1);
+    sleep(0.5 + Math.random());
+    return;
+  }
 
-  sleep(0.05);
+  queryErrors.add(0);
+  recordCacheTelemetry(parsed.done);
+  const leaked = detectRLSLeak(spec.role, parsed.metadata);
+  if (leaked) rlsLeaks.add(1);
+  check(parsed.metadata, { "zero RLS leaks": () => !leaked });
+
+  // Realistic human think-time pacing (0.5s - 1.5s) across 50 concurrent users
+  sleep(0.5 + Math.random());
 }

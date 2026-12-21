@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     reranker_model: str = "BAAI/bge-reranker-base"
     reranker_lora_path: str = ""
     reranker_max_candidates: int = Field(default=15, ge=1, le=50)
+    onnx_threads: int = Field(default=2, ge=1, le=32)
+    reranker_max_concurrency: int = Field(default=2, ge=1, le=16)
+    embed_lru_maxsize: int = Field(default=512, ge=0, le=10000)
     abstention_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
     hybrid_vector_limit: int = Field(default=40, ge=1)
     hybrid_bm25_limit: int = Field(default=40, ge=1)
