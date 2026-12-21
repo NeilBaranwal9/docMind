@@ -37,6 +37,9 @@ evals/checkpoints/**/*.pth
 evals/checkpoints/**/*.onnx
 evals/results/*.tmp
 *.png
+*.mp4
+*.webm
+*.mov
 verify_gate*.py
 
 # Local tooling / OS / IDE

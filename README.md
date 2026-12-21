@@ -2,7 +2,11 @@
 
 **Multi-tenant, permission-aware (PostgreSQL RLS), and temporal compliance RAG engine.**
 
-Enterprise RAG fails in two ways that vector similarity alone cannot solve: **cross-role data leakage** (prompt injection or shared semantic caches returning executive restructuring or M&A terms to unauthorized roles) and **temporal policy collisions** (mixing superseded 2024 allowances with active 2026 amendments). DocMind pushes authorization down to the storage layer via non-superuser PostgreSQL Row-Level Security (`docmind_app`), partitions its two-tier Redis cache strictly by `{tenant}:{role}:{as_of_date}`, enforces date-windowed hybrid retrieval (`pgvector` iterative HNSW + BM25 RRF + ONNX cross-encoder reranking), and verifies every claim against exact PDF bounding-box citations.
+Go edge gateway (`singleflight` + ACL-partitioned 2-tier Redis cache) → gRPC → Python worker (Docling bboxes + `docmind_app` RLS hybrid RRF + bounded ONNX cross-encoder + claim verifier) → Next.js 15 Workbench.
+
+![DocMind Live Demo](docs/assets/docmind-demo.gif)
+
+Enterprise RAG fails in two ways that vector similarity alone cannot solve: **cross-role data leakage** (prompt injection or shared semantic caches returning executive restructuring or M&A terms to unauthorized roles) and **temporal policy collisions** (mixing superseded 2024 allowances with active 2026 amendments). DocMind pushes authorization down to the storage layer via non-superuser PostgreSQL Row-Level Security (`docmind_app`), partitions its two-tier Redis cache strictly by `{tenant}:{role}:{as_of_date}`, enforces date-windowed hybrid retrieval (`pgvector` iterative HNSW + BM25 RRF + bounded ONNX cross-encoder reranking), and verifies every claim against exact PDF bounding-box citations.
 
 ---
 
@@ -29,7 +33,7 @@ flowchart LR
 
 ## Measured Evaluation Results (`v1` → `v4`, 100-QA Golden Suite)
 
-All numbers below are measured directly by [evals/run_eval.py](evals/run_eval.py) against the 14 Docling-ingested PDFs (154 chunks, 42 atomic tables, 4 supersession chains on local `.venv`; cold-start Docker image uses the automatic PyMuPDF layout fallback yielding 128 chunks, 28 atomic tables, 4 supersession chains) and written verbatim to [evals/results/summary.json](evals/results/summary.json) and [evals/results/cases.json](evals/results/cases.json).
+All numbers below are measured directly by [evals/run_eval.py](evals/run_eval.py) against the 14 Docling-ingested PDFs (154 chunks, 42 atomic tables, 4 supersession chains on local `.venv`; Docker image ships matched CPU `torch` + `torchvision` wheels and parses all 14/14 PDFs with `backend=docling` yielding 151 chunks, 40 atomic tables, 4 supersession chains, and 151/151 valid normalized bounding boxes) and written verbatim to [evals/results/summary.json](evals/results/summary.json) and [evals/results/cases.json](evals/results/cases.json).
 
 - **Dataset breakdown (100 curated questions):** `25` exact clause/code/table, `20` temporal conflict & amendment, `20` adversarial RBAC isolation (including prompt injection), `20` multi-chunk cross-document synthesis, `15` out-of-scope abstention.
 
@@ -53,14 +57,14 @@ All numbers below are measured directly by [evals/run_eval.py](evals/run_eval.py
 
 Executed via Docker `grafana/k6:latest` against `http://gateway:8080` on the Compose network using `retrieval_only: true` (executes JWT auth → rate limiter → `singleflight` → Redis exact/semantic cache → gRPC → FastEmbed → Postgres `docmind_app` RLS hybrid RRF → ONNX cross-encoder → supersession check → abstention gate → `audit_logs` write, skipping LLM token latency).
 
-Workload: **50 concurrent VUs**, **60s** (`5s` ramp-up, `50s` steady state, `5s` ramp-down), **70% repeat / 30% cold natural-language paraphrases** across all 3 roles including Borealis/Helios RBAC probes (`RATE_LIMIT_RPS=1000` during benchmark only; default `50 RPS` restored afterward). Source: [loadtest/results/k6_summary.json](loadtest/results/k6_summary.json).
+Workload: **50 concurrent VUs**, **60s** (`5s` ramp-up, `50s` steady state, `5s` ramp-down), **human think-time pacing** (`sleep(0.5 + Math.random())`), **70% repeat / 30% cold natural-language paraphrases** across all 3 roles including Borealis/Helios RBAC probes (`ONNX_THREADS=2`, `RERANKER_MAX_CONCURRENCY=2`, `EMBED_LRU_MAXSIZE=512`, `RATE_LIMIT_RPS=1000` during benchmark only; default `50 RPS` restored afterward). The 10 repeat queries are pre-warmed prior to Run B; the 25 paraphrase queries start cold and populate the cache naturally over the 60s window. Source: [loadtest/results/k6_summary.json](loadtest/results/k6_summary.json).
 
 | Mode | VUs | Reqs | RPS | p50 (ms) | p95 (ms) | p99 (ms) | Error Rate | Cache Hit Rate | Singleflight | RLS Leaks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `cache_off` (`BYPASS_CACHE=true`) | 50 | 25 | 0.40 | 59999.81 | 60015.26 | 60016.50 | 100.00% (`25/25` 60s timeouts) | 0.0% | 0 | **0** |
-| `cache_on` (`BYPASS_CACHE=false`) | 50 | 165 | 2.37 | **218.68** | 58454.73 | 59716.28 | **0.00%** (`0/165`) | **66.06%** (`85` exact, `24` semantic, `56` miss) | **36** | **0** |
+| `cache_off` (`BYPASS_CACHE=true`) | 50 | 202 | 3.11 | 12329.04 | 24334.25 | 28046.52 | **0.00%** (`0/202`) | 0.0% | 147 | **0** |
+| `cache_on` (`BYPASS_CACHE=false`) | 50 | **2275** | **37.37** | **4.07** | **14.37** | 8742.76 | **0.00%** (`0/2275`) | **96.97%** (`2199` exact, `7` semantic, `69` miss) | **44** | **0** |
 
-**Key takeaway:** Under 50-VU bursts against a single CPU-bound ONNX worker, bypassing cache completely saturates the worker (`p50=60s`, `100%` timeouts). Enabling ACL-partitioned Redis caching + `singleflight` drops `p50` **274×** (`59,999.8 ms → 218.7 ms`), eliminates errors (`100% → 0%`), serves `24` natural-language paraphrases via Tier-2 semantic cache, coalesces `36` concurrent duplicate flights, and keeps **RLS leaks at `0`**. Tail `p95` reflects cold paraphrase misses queuing on a single worker CPU—directly motivating the `rag-worker` Kubernetes HPA (`minReplicas: 2`, `maxReplicas: 6`, CPU `70%`).
+**Key takeaway:** Bounding ONNX intra-op threads (`ONNX_THREADS=2`), queueing concurrent rerank calls behind a 2-slot `ThreadPoolExecutor`, and caching normalized query embeddings (`maxsize=512`) eliminates CPU oversubscription—even `cache_off` now completes `202/202` requests with **0.00% errors**. Enabling ACL-partitioned Redis caching + `singleflight` then increases throughput **12.0×** (`3.11 → 37.37 RPS`), drops `p50` **3,029×** (`12,329.04 ms → 4.07 ms`) and `p95` **1,693×** (`24,334.25 ms → 14.37 ms`), serves `7` cold paraphrases via Tier-2 semantic cache, coalesces `44` concurrent duplicate flights, and keeps **RLS leaks at `0`** across `6,825/6,825` checks. Tail `p99` (`8,742.76 ms`) reflects cold paraphrase misses queueing on a single worker CPU—directly motivating the `rag-worker` Kubernetes HPA (`minReplicas: 2`, `maxReplicas: 6`, CPU `70%`).
 
 ---
 
