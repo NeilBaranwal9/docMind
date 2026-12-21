@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -83,7 +84,9 @@ func RequestID(next http.Handler) http.Handler {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 		if reqID == "" {
 			var b [8]byte
-			_, _ = rand.Read(b[:])
+			if _, err := rand.Read(b[:]); err != nil {
+				log.Printf("request id entropy error: %v", err)
+			}
 			reqID = hex.EncodeToString(b[:])
 		}
 		w.Header().Set("X-Request-ID", reqID)

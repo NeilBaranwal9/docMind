@@ -39,6 +39,16 @@ export function isBenignPdfTeardownError(err: unknown): boolean {
   return BENIGN_TEARDOWN_SUBSTRINGS.some((sub) => msg.includes(sub));
 }
 
+function metaFromSelection(selection: PdfSelection, fromList?: DocumentRecord): PdfActiveMeta {
+  return {
+    docCode: selection.docCode,
+    version: selection.version,
+    effectiveFrom: selection.effectiveFrom ?? fromList?.effective_from ?? "",
+    effectiveTo: selection.effectiveTo ?? fromList?.effective_to ?? "",
+    accessRoles: selection.accessRoles ?? fromList?.access_roles ?? [],
+  };
+}
+
 export function resolveActivePdfMeta(
   selection: PdfSelection | null,
   visibleDocs: DocumentRecord[],
@@ -46,20 +56,14 @@ export function resolveActivePdfMeta(
 ): PdfActiveMeta | null {
   const fromList = visibleDocs.find((d) => d.id === activeDocId);
   if (selection && selection.documentId === activeDocId) {
-    return {
-      docCode: selection.docCode,
-      version: selection.version,
-      effectiveFrom: selection.effectiveFrom || fromList?.effective_from || "",
-      effectiveTo: selection.effectiveTo || fromList?.effective_to || "",
-      accessRoles: selection.accessRoles || fromList?.access_roles || [],
-    };
+    return metaFromSelection(selection, fromList);
   }
   if (!fromList) return null;
   return {
     docCode: fromList.doc_code,
     version: fromList.version,
     effectiveFrom: fromList.effective_from,
-    effectiveTo: fromList.effective_to || "",
+    effectiveTo: fromList.effective_to ?? "",
     accessRoles: fromList.access_roles,
   };
 }
@@ -72,8 +76,10 @@ export function cancelRenderTask(
   taskRef.current = null;
   try {
     task.cancel();
-  } catch {
-    // Task already finalized before cancellation
+  } catch (err) {
+    if (!isBenignPdfTeardownError(err)) {
+      console.warn("pdf.js render cancel warning:", err);
+    }
   }
 }
 

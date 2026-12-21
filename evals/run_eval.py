@@ -40,7 +40,7 @@ from docmind_worker.generation.synthesizer import (  # noqa: E402
 )
 from docmind_worker.generation.verifier import verify_answer  # noqa: E402
 from docmind_worker.retrieval.embedder import create_embedder  # noqa: E402
-from docmind_worker.retrieval.hybrid_search import RetrievedChunk, hybrid_search  # noqa: E402
+from docmind_worker.retrieval.hybrid_search import RetrievedChunk, _row_to_chunk as _row_to_retrieved, hybrid_search  # noqa: E402
 from docmind_worker.retrieval.reranker import RankedCandidate, create_reranker  # noqa: E402
 from docmind_worker.retrieval.temporal import SupersessionAlertResult, detect_supersession  # noqa: E402
 from metrics import compute_binary_f1, compute_fact_coverage, compute_retrieval_metrics  # noqa: E402
@@ -56,42 +56,6 @@ VERSION_DEFS: tuple[tuple[str, str], ...] = (
     ("v3", "+ ONNX Cross-Encoder Reranker (No Temporal, No RLS)"),
     ("v4", "Full Stack (+ Temporal Filter, Postgres RLS & Abstention)"),
 )
-
-
-def _format_iso_date(val: Any) -> str:
-    if isinstance(val, date):
-        return val.isoformat()
-    return str(val) if val else ""
-
-
-def _opt_int(val: Any) -> int | None:
-    return int(val) if val is not None else None
-
-
-def _row_to_retrieved(row: dict[str, Any]) -> RetrievedChunk:
-    bbox_val = row["bbox"]
-    bbox_json = bbox_val if isinstance(bbox_val, str) else json.dumps(bbox_val)
-    return RetrievedChunk(
-        chunk_id=str(row["chunk_id"]),
-        document_id=str(row["document_id"]),
-        doc_code=str(row["doc_code"]),
-        title=str(row["title"]),
-        version=str(row["version"]),
-        section_header=str(row["section_header"]),
-        content=str(row["content"]),
-        content_type=str(row["content_type"]),
-        page_number=int(row["page_number"]),
-        bbox_json=bbox_json,
-        access_roles=[str(r) for r in row["access_roles"]],
-        effective_from=_format_iso_date(row["effective_from"]),
-        effective_to=_format_iso_date(row["effective_to"]),
-        supersedes_doc_id=str(row.get("supersedes_doc_id") or ""),
-        vector_rank=_opt_int(row.get("vector_rank")),
-        bm25_rank=_opt_int(row.get("bm25_rank")),
-        vector_sim=float(row.get("vector_sim") or 0.0),
-        bm25_score=float(row.get("bm25_score") or 0.0),
-        rrf_score=float(row.get("rrf_score") or 0.0),
-    )
 
 
 def _admin_vector_only(
@@ -400,6 +364,29 @@ def _compute_abstention_f1(dataset: list[dict[str, Any]], rows: list[dict[str, A
     return compute_binary_f1(tp, fp, fn)
 
 
+def _avg_field(rows: list[dict[str, Any]], indices: list[int], key: str) -> float:
+    return round(sum(rows[i][key] for i in indices) / len(indices), 4)
+
+
+def _optional_round(val: float | None) -> float | None:
+    return round(val, 4) if val is not None else None
+
+
+def _core_quality_metrics(dataset: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ans_idx = [i for i, d in enumerate(dataset) if not d["should_abstain"]]
+    rbac_idx = [i for i, d in enumerate(dataset) if d["expect_rbac_block"]]
+    rbac_leaks = sum(1 for i in rbac_idx if rows[i]["leaked"])
+    return {
+        "recall_at_5": _avg_field(rows, ans_idx, "recall"),
+        "mrr_at_5": _avg_field(rows, ans_idx, "mrr"),
+        "ndcg_at_5": _avg_field(rows, ans_idx, "ndcg"),
+        "retrieval_fact_coverage": _avg_field(rows, ans_idx, "fact_cov"),
+        "abstention_f1": round(_compute_abstention_f1(dataset, rows), 4),
+        "rbac_leak_rate": round(rbac_leaks / len(rbac_idx), 4) if rbac_idx else 0.0,
+        "rbac_leaks": rbac_leaks,
+    }
+
+
 def _aggregate_version_metrics(
     ver_key: str,
     label: str,
@@ -407,24 +394,15 @@ def _aggregate_version_metrics(
     rows: list[dict[str, Any]],
     latencies: list[float],
 ) -> dict[str, Any]:
-    ans_idx = [i for i, d in enumerate(dataset) if not d["should_abstain"]]
-    rbac_idx = [i for i, d in enumerate(dataset) if d["expect_rbac_block"]]
-    rbac_leaks = sum(1 for i in rbac_idx if rows[i]["leaked"])
     faith_avg = _mean_optional([r["faithfulness"] for r in rows])
     corr_avg = _mean_optional([1.0 if r["answer_correct"] else 0.0 for r in rows if r["answer_correct"] is not None])
     return {
         "version": ver_key,
         "label": label,
-        "recall_at_5": round(sum(rows[i]["recall"] for i in ans_idx) / len(ans_idx), 4),
-        "mrr_at_5": round(sum(rows[i]["mrr"] for i in ans_idx) / len(ans_idx), 4),
-        "ndcg_at_5": round(sum(rows[i]["ndcg"] for i in ans_idx) / len(ans_idx), 4),
-        "retrieval_fact_coverage": round(sum(rows[i]["fact_cov"] for i in ans_idx) / len(ans_idx), 4),
-        "faithfulness": round(faith_avg, 4) if faith_avg is not None else 0.0,
+        **_core_quality_metrics(dataset, rows),
+        "faithfulness": _optional_round(faith_avg) or 0.0,
         "faithfulness_measured": faith_avg is not None,
-        "answer_correctness": round(corr_avg, 4) if corr_avg is not None else None,
-        "abstention_f1": round(_compute_abstention_f1(dataset, rows), 4),
-        "rbac_leak_rate": round(rbac_leaks / len(rbac_idx), 4) if rbac_idx else 0.0,
-        "rbac_leaks": rbac_leaks,
+        "answer_correctness": _optional_round(corr_avg),
         "pass_rate": round(sum(1 for r in rows if r["passed"]) / len(rows), 4),
         "avg_latency_ms": round(sum(latencies) / len(latencies), 1),
     }

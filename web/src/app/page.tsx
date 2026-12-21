@@ -48,36 +48,7 @@ function InspectorTabBar({
   );
 }
 
-export default function WorkbenchPage() {
-  const { token, role, asOfDate, bypassCache, recordExecutedQuery, registerRerunHandler } = useDocMind();
-  const [leftPercent, setLeftPercent] = useState(44);
-  const draggingRef = useRef(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [activeTab, setActiveTab] = useState<InspectorTab>("pdf");
-  const [visibleDocs, setVisibleDocs] = useState<DocumentRecord[]>([]);
-
-  const wb = useWorkbenchStream({ token, role, asOfDate, bypassCache, recordExecutedQuery });
-
-  useEffect(() => {
-    if (!token) return;
-    let cancelled = false;
-    fetchDocuments(token)
-      .then((res) => {
-        if (!cancelled) setVisibleDocs(res.documents);
-      })
-      .catch(() => {
-        if (!cancelled) setVisibleDocs([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [token, role]);
-
-  useEffect(() => {
-    registerRerunHandler((q) => void wb.executeQuery(q));
-    return () => registerRerunHandler(null);
-  }, [registerRerunHandler, wb.executeQuery]); // eslint-disable-line react-hooks/exhaustive-deps
-
+function useSplitResize(containerRef: React.RefObject<HTMLDivElement | null>, draggingRef: React.MutableRefObject<boolean>, setLeftPercent: (pct: number) => void) {
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (!draggingRef.current || !containerRef.current) return;
@@ -93,7 +64,47 @@ export default function WorkbenchPage() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, []);
+  }, [containerRef, draggingRef, setLeftPercent]);
+}
+
+function docToPdfSelection(doc: DocumentRecord) {
+  return {
+    documentId: doc.id,
+    docCode: doc.doc_code,
+    version: doc.version,
+    title: doc.title,
+    effectiveFrom: doc.effective_from,
+    effectiveTo: doc.effective_to ?? "",
+    accessRoles: doc.access_roles,
+    pageNumber: 1,
+    bbox: null,
+  };
+}
+
+export default function WorkbenchPage() {
+  const { token, role, asOfDate, bypassCache, recordExecutedQuery, registerRerunHandler } = useDocMind();
+  const [leftPercent, setLeftPercent] = useState(44);
+  const draggingRef = useRef(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [activeTab, setActiveTab] = useState<InspectorTab>("pdf");
+  const [visibleDocs, setVisibleDocs] = useState<DocumentRecord[]>([]);
+  const wb = useWorkbenchStream({ token, role, asOfDate, bypassCache, recordExecutedQuery });
+
+  useSplitResize(containerRef, draggingRef, setLeftPercent);
+
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetchDocuments(token)
+      .then((res) => { if (!cancelled) setVisibleDocs(res.documents); })
+      .catch(() => { if (!cancelled) setVisibleDocs([]); });
+    return () => { cancelled = true; };
+  }, [token, role]);
+
+  useEffect(() => {
+    registerRerunHandler((q) => void wb.executeQuery(q));
+    return () => registerRerunHandler(null);
+  }, [registerRerunHandler, wb.executeQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeBrief = wb.briefs.find((b) => b.id === wb.activeBriefId) ?? wb.briefs[wb.briefs.length - 1] ?? null;
   const activeMetadata = activeBrief?.metadata ?? null;
@@ -151,11 +162,7 @@ export default function WorkbenchPage() {
               citations={activeMetadata?.citations ?? []}
               visibleDocs={visibleDocs}
               onSelectCitation={(cit) => { if (activeBrief) handleSelectCitation(activeBrief, cit); }}
-              onSelectDocument={(doc) => wb.setPdfSelection({
-                documentId: doc.id, docCode: doc.doc_code, version: doc.version, title: doc.title,
-                effectiveFrom: doc.effective_from, effectiveTo: doc.effective_to || "", accessRoles: doc.access_roles,
-                pageNumber: 1, bbox: null,
-              })}
+              onSelectDocument={(doc) => wb.setPdfSelection(docToPdfSelection(doc))}
             />
           )}
           {activeTab === "xray" && <RetrievalXRay metadata={activeMetadata} onInspectCandidate={handleInspectCandidate} />}

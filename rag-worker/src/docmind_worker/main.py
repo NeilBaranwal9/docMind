@@ -112,6 +112,21 @@ def create_app(state: WorkerState) -> FastAPI:
         docs = await asyncio.to_thread(_query)
         return {"tenant_id": t_id, "role": role, "count": len(docs), "documents": docs}
 
+    def _persist_validated_pdf(filename: str | None, doc_code: str, version: str, pdf_bytes: bytes) -> tuple[Path, str]:
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+        safe_name = Path(filename or f"{doc_code}-{version}.pdf").name
+        state.settings.corpus_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = state.settings.corpus_dir / safe_name
+        dest_path.write_bytes(pdf_bytes)
+        return dest_path, safe_name
+
+    def _parse_roles_csv(raw_roles: str) -> list[str]:
+        roles = [r.strip().lower() for r in raw_roles.split(",") if r.strip()]
+        if not roles:
+            raise HTTPException(status_code=400, detail="At least one access_role is required.")
+        return roles
+
     @app.post("/ingest")
     async def ingest_upload(
         file: UploadFile = File(...),  # noqa: B008
@@ -127,18 +142,8 @@ def create_app(state: WorkerState) -> FastAPI:
     ) -> dict[str, Any]:
         if state.ingestion_pipeline is None:
             raise HTTPException(status_code=503, detail="Ingestion pipeline not initialized.")
-        pdf_bytes = await file.read()
-        if not pdf_bytes.startswith(b"%PDF"):
-            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-        roles = [r.strip().lower() for r in access_roles.split(",") if r.strip()]
-        if not roles:
-            raise HTTPException(status_code=400, detail="At least one access_role is required.")
-
-        safe_name = Path(file.filename or f"{doc_code}-{version}.pdf").name
-        state.settings.corpus_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = state.settings.corpus_dir / safe_name
-        dest_path.write_bytes(pdf_bytes)
-
+        roles = _parse_roles_csv(access_roles)
+        dest_path, safe_name = _persist_validated_pdf(file.filename, doc_code, version, await file.read())
         result = await asyncio.to_thread(
             state.ingestion_pipeline.ingest_document,
             tenant_id=tenant_id.strip() or state.settings.tenant_id,

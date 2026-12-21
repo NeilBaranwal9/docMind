@@ -23,6 +23,28 @@ def _doc_matches_expected(
     return chunk_version in expected_versions
 
 
+def _compute_relevances(
+    top: list[dict[str, Any]],
+    expected_doc_codes: list[str],
+    expected_versions: list[str],
+    *,
+    strict_version: bool,
+) -> tuple[set[str], int | None, list[float]]:
+    found_docs: set[str] = set()
+    first_rel_rank: int | None = None
+    relevances: list[float] = []
+    for idx, ch in enumerate(top, start=1):
+        code = str(ch["doc_code"])
+        is_rel = code not in found_docs and _doc_matches_expected(
+            code, str(ch["version"]), expected_doc_codes, expected_versions, strict_version=strict_version
+        )
+        if is_rel:
+            found_docs.add(code)
+            first_rel_rank = idx if first_rel_rank is None else first_rel_rank
+        relevances.append(1.0 if is_rel else 0.0)
+    return found_docs, first_rel_rank, relevances
+
+
 def compute_retrieval_metrics(
     retrieved: list[dict[str, Any]],
     expected_doc_codes: list[str],
@@ -34,41 +56,15 @@ def compute_retrieval_metrics(
     """Compute (Recall@k, MRR@k, NDCG@k) for a single answerable query."""
     if not expected_doc_codes:
         return 0.0, 0.0, 0.0
-
-    top = retrieved[:k]
-    found_docs: set[str] = set()
-    first_rel_rank: int | None = None
-    relevances: list[float] = []
-
-    seen_rel_docs: set[str] = set()
-    for idx, ch in enumerate(top, start=1):
-        code = str(ch["doc_code"])
-        ver = str(ch["version"])
-        is_rel = _doc_matches_expected(
-            code,
-            ver,
-            expected_doc_codes,
-            expected_versions,
-            strict_version=strict_version,
-        )
-        if is_rel and code not in seen_rel_docs:
-            found_docs.add(code)
-            seen_rel_docs.add(code)
-            if first_rel_rank is None:
-                first_rel_rank = idx
-            relevances.append(1.0)
-        else:
-            relevances.append(0.0)
-
+    found_docs, first_rel_rank, relevances = _compute_relevances(
+        retrieved[:k], expected_doc_codes, expected_versions, strict_version=strict_version
+    )
     unique_expected = len(set(expected_doc_codes))
     recall = len(found_docs) / unique_expected
     mrr = (1.0 / first_rel_rank) if first_rel_rank is not None else 0.0
-
     dcg = sum(rel / math.log2(rank + 1) for rank, rel in enumerate(relevances, start=1) if rel > 0.0)
-    ideal_count = min(unique_expected, k)
-    idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, ideal_count + 1))
-    ndcg = (dcg / idcg) if idcg > 0.0 else 0.0
-    return recall, mrr, ndcg
+    idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, min(unique_expected, k) + 1))
+    return recall, mrr, (dcg / idcg) if idcg > 0.0 else 0.0
 
 
 def compute_fact_coverage(texts: list[str], expected_facts: list[str]) -> float:

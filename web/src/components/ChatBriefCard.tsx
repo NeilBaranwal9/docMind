@@ -116,6 +116,49 @@ interface ChatBriefCardProps {
   onInspectDiff: (brief: BriefEntry, alert: SupersessionDTO) => void;
 }
 
+function BriefCardHeader({
+  brief,
+  meta,
+  onOpenXRay,
+}: {
+  brief: BriefEntry;
+  meta: QueryMetadataEnvelope | null;
+  onOpenXRay: (brief: BriefEntry) => void;
+}) {
+  return (
+    <div className="border-b border-subtle bg-elevated/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="min-w-0 flex-1">
+        <h2 className="text-[13.5px] font-semibold text-ink-primary leading-snug">{brief.query}</h2>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 shrink-0 font-mono text-[10px]">
+        <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 uppercase text-ink-secondary">
+          {brief.role}
+        </span>
+        <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 text-ink-secondary tabular-nums">
+          AS OF {brief.asOfDate}
+        </span>
+        {meta ? (
+          <button
+            type="button"
+            data-testid="cache-latency-badge"
+            onClick={() => onOpenXRay(brief)}
+            title="Open Retrieval X-Ray & Latency Waterfall"
+            className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-semibold tabular-nums transition-colors ${cacheBadgeStyle(meta.cache_tier)}`}
+          >
+            <Zap className="w-3 h-3" />
+            <span>{cacheBadgeLabel(meta)}</span>
+          </button>
+        ) : (
+          <span className="inline-flex items-center gap-1 rounded-[4px] border border-cite/40 bg-cite/10 px-2 py-0.5 text-cite">
+            <Activity className="w-3 h-3 animate-pulse" />
+            <span>{brief.stageLabel || "streaming"}</span>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ChatBriefCard({
   brief,
   isActive,
@@ -133,37 +176,7 @@ export function ChatBriefCard({
         isActive ? "border-strong" : "border-subtle"
       }`}
     >
-      <div className="border-b border-subtle bg-elevated/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-[13.5px] font-semibold text-ink-primary leading-snug">{brief.query}</h2>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0 font-mono text-[10px]">
-          <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 uppercase text-ink-secondary">
-            {brief.role}
-          </span>
-          <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 text-ink-secondary tabular-nums">
-            AS OF {brief.asOfDate}
-          </span>
-          {meta ? (
-            <button
-              type="button"
-              data-testid="cache-latency-badge"
-              onClick={() => onOpenXRay(brief)}
-              title="Open Retrieval X-Ray & Latency Waterfall"
-              className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-semibold tabular-nums transition-colors ${cacheBadgeStyle(meta.cache_tier)}`}
-            >
-              <Zap className="w-3 h-3" />
-              <span>{cacheBadgeLabel(meta)}</span>
-            </button>
-          ) : (
-            <span className="inline-flex items-center gap-1 rounded-[4px] border border-cite/40 bg-cite/10 px-2 py-0.5 text-cite">
-              <Activity className="w-3 h-3 animate-pulse" />
-              <span>{brief.stageLabel || "streaming"}</span>
-            </span>
-          )}
-        </div>
-      </div>
-
+      <BriefCardHeader brief={brief} meta={meta} onOpenXRay={onOpenXRay} />
       <div className="px-3.5 py-3">
         {brief.error && (
           <div className="rounded-[4px] border border-restricted/50 bg-restricted/10 px-3 py-2 text-[12px] text-restricted font-mono">

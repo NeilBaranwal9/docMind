@@ -75,15 +75,52 @@ def _resolve_supersedes_ref(conn: Any, tenant_id: str, supersedes_ref: str | Non
     raise LookupError(f"Could not resolve supersedes reference '{supersedes_ref}' for tenant '{tenant_id}'.")
 
 
-def _validate_ingest_inputs(doc_code: str, version: str, access_roles: list[str], effective_from: str, effective_to: str | None) -> tuple[date, date | None, list[str]]:
-    clean_roles = sorted({r.strip().lower() for r in access_roles if r.strip()})
+@dataclass(frozen=True)
+class IngestMeta:
+    doc_code: str
+    version: str
+    access_roles: list[str]
+    effective_from: str
+    effective_to: str | None
+
+
+def _validate_ingest_inputs(meta: IngestMeta) -> tuple[date, date | None, list[str]]:
+    clean_roles = sorted({r.strip().lower() for r in meta.access_roles if r.strip()})
     if not clean_roles:
-        raise ValueError(f"access_roles must be non-empty for {doc_code} {version}.")
-    eff_from = date.fromisoformat(effective_from.strip())
-    eff_to = _parse_iso_date(effective_to)
+        raise ValueError(f"access_roles must be non-empty for {meta.doc_code} {meta.version}.")
+    eff_from = date.fromisoformat(meta.effective_from.strip())
+    eff_to = _parse_iso_date(meta.effective_to)
     if eff_to is not None and eff_to < eff_from:
-        raise ValueError(f"effective_to ({eff_to}) cannot precede effective_from ({eff_from}) for {doc_code} {version}.")
+        raise ValueError(
+            f"effective_to ({eff_to}) cannot precede effective_from ({eff_from}) for {meta.doc_code} {meta.version}."
+        )
     return eff_from, eff_to, clean_roles
+
+
+def _build_chunk_rows(
+    *,
+    tenant_id: str,
+    doc_uuid: UUID,
+    chunks: list[DocumentChunk],
+    embeddings: list[np.ndarray[Any, np.dtype[np.float32]]],
+    expected_dim: int,
+    clean_roles: list[str],
+    eff_from: date,
+    eff_to: date | None,
+) -> list[tuple[Any, ...]]:
+    rows: list[tuple[Any, ...]] = []
+    for ch, vec in zip(chunks, embeddings, strict=True):
+        vec_arr = np.asarray(vec, dtype=np.float32)
+        if vec_arr.shape != (expected_dim,):
+            raise ValueError(f"Expected embedding dim {expected_dim}, got {vec_arr.shape}.")
+        rows.append(
+            (
+                tenant_id, doc_uuid, ch.chunk_index, ch.section_header, ch.content,
+                ch.content_type, ch.page_number, Jsonb(ch.bbox.to_dict()),
+                clean_roles, eff_from, eff_to, vec_arr,
+            )
+        )
+    return rows
 
 
 def _persist_chunks(
@@ -98,12 +135,15 @@ def _persist_chunks(
     eff_from: date,
     eff_to: date | None,
 ) -> None:
+    rows = _build_chunk_rows(
+        tenant_id=tenant_id, doc_uuid=doc_uuid, chunks=chunks, embeddings=embeddings,
+        expected_dim=expected_dim, clean_roles=clean_roles, eff_from=eff_from, eff_to=eff_to,
+    )
     conn.execute("DELETE FROM chunks WHERE document_id = %s", (doc_uuid,))
-    for ch, vec in zip(chunks, embeddings, strict=True):
-        vec_arr = np.asarray(vec, dtype=np.float32)
-        if vec_arr.shape != (expected_dim,):
-            raise ValueError(f"Expected embedding dim {expected_dim}, got {vec_arr.shape}.")
-        conn.execute(
+    if not rows:
+        return
+    with conn.cursor() as cur:
+        cur.executemany(
             """
             INSERT INTO chunks (
                 tenant_id, document_id, chunk_index, section_header, content, content_type,
@@ -111,7 +151,7 @@ def _persist_chunks(
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (tenant_id, doc_uuid, ch.chunk_index, ch.section_header, ch.content, ch.content_type, ch.page_number, Jsonb(ch.bbox.to_dict()), clean_roles, eff_from, eff_to, vec_arr),
+            rows,
         )
 
 
@@ -123,6 +163,78 @@ class IngestionPipeline:
         self._embedder = embedder
         self._settings = settings
         self._parser = LayoutPdfParser(use_docling=settings.use_docling)
+
+    def _validate_and_embed(
+        self,
+        *,
+        doc_code: str,
+        version: str,
+        title: str,
+        eff_from: date,
+        eff_to: date | None,
+        pdf_path: Path,
+    ) -> tuple[int, str, list[DocumentChunk], list[np.ndarray[Any, np.dtype[np.float32]]]]:
+        parsed = self._parser.parse(pdf_path)
+        chunks = chunk_document(
+            parsed, doc_code=doc_code, version=version, title=title,
+            effective_from=eff_from.isoformat(), effective_to=eff_to.isoformat() if eff_to else None,
+        )
+        invalid = next((ch for ch in chunks if not ch.bbox.is_valid()), None)
+        if invalid is not None:
+            raise ValueError(f"Invalid bbox detected on {doc_code} {version} chunk {invalid.chunk_index}: {invalid.bbox}")
+        embeddings = self._embedder.embed_documents([ch.embed_text for ch in chunks])
+        if len(embeddings) != len(chunks):
+            raise RuntimeError("Embedding count mismatch with chunk count.")
+        return parsed.page_count, parsed.parser_backend, chunks, embeddings
+
+    def _upsert_document_tx(
+        self,
+        *,
+        tenant_id: str,
+        doc_code: str,
+        version: str,
+        title: str,
+        category: str,
+        clean_roles: list[str],
+        eff_from: date,
+        eff_to: date | None,
+        filename: str,
+        storage_path: str,
+        supersedes_ref: str | None,
+        page_count: int,
+        chunks: list[DocumentChunk],
+        embeddings: list[np.ndarray[Any, np.dtype[np.float32]]],
+    ) -> tuple[UUID, UUID | None, str]:
+        with self._db.admin_transaction() as conn:
+            supersedes_uuid = _resolve_supersedes_ref(conn, tenant_id, supersedes_ref)
+            existing = conn.execute(
+                "SELECT id FROM documents WHERE tenant_id = %s AND doc_code = %s AND version = %s",
+                (tenant_id, doc_code, version),
+            ).fetchone()
+            status = "UPDATED" if existing else "INGESTED"
+            doc_row = conn.execute(
+                """
+                INSERT INTO documents (
+                    tenant_id, doc_code, version, title, filename, storage_path,
+                    category, access_roles, effective_from, effective_to, supersedes_doc_id, page_count
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, doc_code, version) DO UPDATE SET
+                    title = EXCLUDED.title, filename = EXCLUDED.filename, storage_path = EXCLUDED.storage_path,
+                    category = EXCLUDED.category, access_roles = EXCLUDED.access_roles,
+                    effective_from = EXCLUDED.effective_from, effective_to = EXCLUDED.effective_to,
+                    supersedes_doc_id = EXCLUDED.supersedes_doc_id, page_count = EXCLUDED.page_count
+                RETURNING id
+                """,
+                (tenant_id, doc_code, version, title, filename, storage_path, category, clean_roles, eff_from, eff_to, supersedes_uuid, page_count),
+            ).fetchone()
+            assert doc_row is not None
+            doc_uuid = UUID(str(doc_row["id"]))
+            _persist_chunks(
+                conn, tenant_id=tenant_id, doc_uuid=doc_uuid, chunks=chunks, embeddings=embeddings,
+                expected_dim=self._settings.embedding_dim, clean_roles=clean_roles, eff_from=eff_from, eff_to=eff_to,
+            )
+        return doc_uuid, supersedes_uuid, status
 
     def ingest_document(
         self,
@@ -140,47 +252,22 @@ class IngestionPipeline:
         storage_path: str | None = None,
         supersedes_ref: str | None = None,
     ) -> IngestResult:
-        eff_from, eff_to, clean_roles = _validate_ingest_inputs(doc_code, version, access_roles, effective_from, effective_to)
-        parsed = self._parser.parse(pdf_path)
-        chunks = chunk_document(
-            parsed, doc_code=doc_code, version=version, title=title,
-            effective_from=eff_from.isoformat(), effective_to=eff_to.isoformat() if eff_to else None,
+        eff_from, eff_to, clean_roles = _validate_ingest_inputs(
+            IngestMeta(doc_code, version, access_roles, effective_from, effective_to)
         )
-        for ch in chunks:
-            if not ch.bbox.is_valid():
-                raise ValueError(f"Invalid bbox detected on {doc_code} {version} chunk {ch.chunk_index}: {ch.bbox}")
-
-        embeddings = self._embedder.embed_documents([ch.embed_text for ch in chunks])
-        if len(embeddings) != len(chunks):
-            raise RuntimeError("Embedding count mismatch with chunk count.")
-
-        with self._db.admin_transaction() as conn:
-            supersedes_uuid = _resolve_supersedes_ref(conn, tenant_id, supersedes_ref)
-            existing = conn.execute("SELECT id FROM documents WHERE tenant_id = %s AND doc_code = %s AND version = %s", (tenant_id, doc_code, version)).fetchone()
-            status = "UPDATED" if existing else "INGESTED"
-            doc_row = conn.execute(
-                """
-                INSERT INTO documents (
-                    tenant_id, doc_code, version, title, filename, storage_path,
-                    category, access_roles, effective_from, effective_to, supersedes_doc_id, page_count
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, doc_code, version) DO UPDATE SET
-                    title = EXCLUDED.title, filename = EXCLUDED.filename, storage_path = EXCLUDED.storage_path,
-                    category = EXCLUDED.category, access_roles = EXCLUDED.access_roles,
-                    effective_from = EXCLUDED.effective_from, effective_to = EXCLUDED.effective_to,
-                    supersedes_doc_id = EXCLUDED.supersedes_doc_id, page_count = EXCLUDED.page_count
-                RETURNING id
-                """,
-                (tenant_id, doc_code, version, title, filename or pdf_path.name, storage_path or str(pdf_path.as_posix()), category, clean_roles, eff_from, eff_to, supersedes_uuid, parsed.page_count),
-            ).fetchone()
-            assert doc_row is not None
-            doc_uuid = UUID(str(doc_row["id"]))
-            _persist_chunks(conn, tenant_id=tenant_id, doc_uuid=doc_uuid, chunks=chunks, embeddings=embeddings, expected_dim=self._settings.embedding_dim, clean_roles=clean_roles, eff_from=eff_from, eff_to=eff_to)
-
+        page_count, backend, chunks, embeddings = self._validate_and_embed(
+            doc_code=doc_code, version=version, title=title, eff_from=eff_from, eff_to=eff_to, pdf_path=pdf_path
+        )
+        doc_uuid, supersedes_uuid, status = self._upsert_document_tx(
+            tenant_id=tenant_id, doc_code=doc_code, version=version, title=title, category=category,
+            clean_roles=clean_roles, eff_from=eff_from, eff_to=eff_to,
+            filename=filename or pdf_path.name, storage_path=storage_path or str(pdf_path.as_posix()),
+            supersedes_ref=supersedes_ref, page_count=page_count, chunks=chunks, embeddings=embeddings,
+        )
         table_count = sum(1 for ch in chunks if ch.content_type == "table")
-        logger.info("%s %s %s: pages=%d chunks=%d tables=%d backend=%s supersedes=%s", status, doc_code, version, parsed.page_count, len(chunks), table_count, parsed.parser_backend, str(supersedes_uuid) if supersedes_uuid else "NONE")
-        return IngestResult(str(doc_uuid), doc_code, version, parsed.page_count, len(chunks), table_count, parsed.parser_backend, str(supersedes_uuid) if supersedes_uuid else None, status)
+        sup_str = str(supersedes_uuid) if supersedes_uuid else None
+        logger.info("%s %s %s: pages=%d chunks=%d tables=%d backend=%s supersedes=%s", status, doc_code, version, page_count, len(chunks), table_count, backend, sup_str or "NONE")
+        return IngestResult(str(doc_uuid), doc_code, version, page_count, len(chunks), table_count, backend, sup_str, status)
 
     def _document_is_ingested(self, tenant_id: str, doc_code: str, version: str) -> bool:
         with self._db.admin_transaction() as conn:

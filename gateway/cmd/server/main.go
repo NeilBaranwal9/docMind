@@ -22,51 +22,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("load config: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	store, err := db.NewStore(ctx, cfg.DatabaseAppURL)
-	cancel()
-	if err != nil {
-		log.Fatalf("init postgres store: %v", err)
-	}
-	defer store.Close()
-
-	redisCache, err := cache.NewRedisCache(cfg.RedisURL, cfg.CacheExactTTL, cfg.CacheSemanticThreshold, cfg.CacheSemanticMaxItems)
-	if err != nil {
-		log.Fatalf("init redis cache: %v", err)
-	}
-	defer func() { _ = redisCache.Close() }()
-
-	pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := redisCache.Ping(pingCtx); err != nil {
-		pingCancel()
-		log.Fatalf("redis ping failed: %v", err)
-	}
-	pingCancel()
-
-	grpcCli, err := grpcclient.New(cfg.RagWorkerGRPCAddr)
-	if err != nil {
-		log.Fatalf("init grpc client: %v", err)
-	}
-	defer func() { _ = grpcCli.Close() }()
-
-	jwtSvc := auth.NewService(cfg.JWTSecret, cfg.JWTIssuer, cfg.TenantID, cfg.JWTTTL)
-	metrics := middleware.NewMetrics(prometheus.DefaultRegisterer)
-	rateLimiter := middleware.NewTenantRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
-	srv := handlers.NewServer(cfg, jwtSvc, redisCache, store, grpcCli, metrics)
-
+func buildRouter(cfg *config.Config, jwtSvc *auth.Service, rateLimiter *middleware.TenantRateLimiter, metrics *middleware.Metrics, srv *handlers.Server) http.Handler {
 	r := chi.NewRouter()
 	r.Use(chimw.Recoverer)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.CORS(cfg.AllowedOrigins))
 	r.Use(middleware.Instrument(metrics))
 
-	// Public operational & role-switch routes
 	r.Get("/health", srv.Health)
 	r.Get("/metrics", srv.Metrics)
 	r.Post("/api/auth/switch-role", srv.SwitchRole)
@@ -89,29 +51,76 @@ func main() {
 		ar.Get("/api/evals", srv.Evals)
 		ar.Get("/api/audit", srv.Audit)
 	})
+	return r
+}
 
+func runServer(cfg *config.Config, handler http.Handler) {
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           r,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0, // SSE streams remain open while tokens stream
 		IdleTimeout:       120 * time.Second,
 	}
-
 	go func() {
 		log.Printf("DocMind Go Edge Gateway listening on :%s (gRPC -> %s)", cfg.Port, cfg.RagWorkerGRPCAddr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()
-
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
+}
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	store, err := db.NewStore(ctx, cfg.DatabaseAppURL)
+	cancel()
+	if err != nil {
+		log.Fatalf("init postgres store: %v", err)
+	}
+	defer store.Close()
+
+	redisCache, err := cache.NewRedisCache(cfg.RedisURL, cfg.CacheExactTTL, cfg.CacheSemanticThreshold, cfg.CacheSemanticMaxItems)
+	if err != nil {
+		log.Fatalf("init redis cache: %v", err)
+	}
+	defer func() {
+		if cerr := redisCache.Close(); cerr != nil {
+			log.Printf("close redis cache: %v", cerr)
+		}
+	}()
+
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := redisCache.Ping(pingCtx); err != nil {
+		pingCancel()
+		log.Fatalf("redis ping failed: %v", err)
+	}
+	pingCancel()
+
+	grpcCli, err := grpcclient.New(cfg.RagWorkerGRPCAddr)
+	if err != nil {
+		log.Fatalf("init grpc client: %v", err)
+	}
+	defer func() {
+		if cerr := grpcCli.Close(); cerr != nil {
+			log.Printf("close grpc client: %v", cerr)
+		}
+	}()
+
+	jwtSvc := auth.NewService(cfg.JWTSecret, cfg.JWTIssuer, cfg.TenantID, cfg.JWTTTL)
+	metrics := middleware.NewMetrics(prometheus.DefaultRegisterer)
+	rateLimiter := middleware.NewTenantRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
+	srv := handlers.NewServer(cfg, jwtSvc, redisCache, store, grpcCli, metrics)
+	runServer(cfg, buildRouter(cfg, jwtSvc, rateLimiter, metrics, srv))
 }

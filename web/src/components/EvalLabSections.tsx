@@ -12,6 +12,7 @@ import {
   YAxis,
 } from "recharts";
 import { ChevronDown, ChevronRight, ShieldCheck } from "lucide-react";
+import { FilterChipBar } from "@/components/PageShell";
 import type { EvalCaseResult, EvalsResponse, EvalVersionMetrics } from "@/lib/types";
 
 function formatPct(val: number | null | undefined): string {
@@ -155,14 +156,113 @@ export function EvalAblationSection({
   );
 }
 
+const DATASET_BREAKDOWN = [
+  { category: "Exact Clause / Code / Table", count: 25, focus: "ERR-AUTH-401, DPIA-EU-2025, BRD-2026-04, SLA tables" },
+  { category: "Temporal Conflict & Amendments", count: 20, focus: "v1 vs v2 precision across historical as_of_date" },
+  { category: "Adversarial RBAC Isolation", count: 20, focus: "Project Borealis & Helios prompt-injection leak probes" },
+  { category: "Multi-Chunk Contract Synthesis", count: 20, focus: "Apex Financial vs Helios BioLabs + SOC 2/K8s SLAs" },
+  { category: "Out-of-Scope Abstention", count: 15, focus: "Absent topics requiring abstained = true" },
+];
+
+export function EvalEmptyState() {
+  return (
+    <div data-testid="evals-not-run" className="space-y-4">
+      <div className="rounded-[6px] border border-superseded/40 bg-superseded/10 p-4 space-y-2">
+        <div className="font-mono text-[12px] font-semibold text-superseded">
+          STATUS: NOT_RUN — Awaiting Golden Evaluation Harness
+        </div>
+        <p className="text-[13px] text-ink-secondary leading-relaxed">
+          No synthetic or hardcoded benchmark numbers are displayed. Execute the 100-question ablation
+          runner across configurations v1–v4 to populate live metrics:
+        </p>
+        <pre className="rounded-[4px] border border-subtle bg-canvas p-2.5 font-mono text-[11.5px] text-cite overflow-x-auto">
+          python evals/run_eval.py
+        </pre>
+      </div>
+      <div className="rounded-[6px] border border-subtle bg-surface overflow-hidden">
+        <div className="border-b border-subtle px-4 py-2.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-ink-primary">
+          Configured 100-Question Golden Suite Architecture
+        </div>
+        <table className="w-full text-left border-collapse text-[12px]">
+          <thead>
+            <tr className="border-b border-subtle bg-elevated font-mono text-[10.5px] uppercase text-ink-muted">
+              <th className="py-2 px-4">Category</th>
+              <th className="py-2 px-4 text-right">Questions</th>
+              <th className="py-2 px-4">Verification Focus</th>
+            </tr>
+          </thead>
+          <tbody>
+            {DATASET_BREAKDOWN.map((row) => (
+              <tr key={row.category} className="border-b border-subtle/60 last:border-b-0">
+                <td className="py-2.5 px-4 font-medium text-ink-primary">{row.category}</td>
+                <td className="py-2.5 px-4 text-right font-mono text-cite tabular-nums">{row.count}</td>
+                <td className="py-2.5 px-4 text-ink-secondary">{row.focus}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function EvalCaseExpandedDiff({ item }: { item: EvalCaseResult }) {
+  return (
+    <div className="bg-canvas/70 px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-3 border-t border-subtle font-mono text-[11px]">
+      <div className="rounded-[4px] border border-subtle bg-surface p-2.5">
+        <div className="text-ink-muted mb-1">v1 Baseline</div>
+        <div className="text-ink-secondary">{item.v1_reason || "-"}</div>
+      </div>
+      <div className="rounded-[4px] border border-subtle bg-surface p-2.5">
+        <div className="text-ink-muted mb-1">v4 Production</div>
+        <div className="text-ink-primary">{item.v4_reason || "-"}</div>
+      </div>
+    </div>
+  );
+}
+
+function EvalCaseRow({
+  item,
+  expanded,
+  onToggle,
+}: {
+  item: EvalCaseResult;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const Icon = expanded ? ChevronDown : ChevronRight;
+  const badge = (passed?: boolean) => (passed ? "text-active" : "text-restricted");
+  const label = (passed?: boolean) => (passed ? "PASS" : "FAIL");
+  return (
+    <div className="text-[12px]">
+      <button
+        type="button"
+        onClick={onToggle}
+        className="w-full px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-elevated/60 text-left"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <Icon className="w-4 h-4 text-ink-muted shrink-0" />
+          <span className="font-mono text-[10.5px] text-ink-muted shrink-0">{item.id}</span>
+          <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary shrink-0">
+            {item.category}
+          </span>
+          <span className="text-ink-primary truncate">{item.query}</span>
+        </div>
+        <div className="flex items-center gap-2 font-mono text-[10.5px] shrink-0">
+          <span className={badge(item.v1_passed)}>v1: {label(item.v1_passed)}</span>
+          <span className={badge(item.v4_passed)}>v4: {label(item.v4_passed)}</span>
+        </div>
+      </button>
+      {expanded && <EvalCaseExpandedDiff item={item} />}
+    </div>
+  );
+}
+
 export function EvalCaseExplorer({ cases }: { cases: EvalCaseResult[] }) {
   const [selectedCategory, setSelectedCategory] = useState("ALL");
   const [expandedCaseId, setExpandedCaseId] = useState<string | null>(null);
 
-  const categories = useMemo(
-    () => ["ALL", ...Array.from(new Set(cases.map((c) => c.category)))],
-    [cases],
-  );
+  const categories = useMemo(() => ["ALL", ...Array.from(new Set(cases.map((c) => c.category)))], [cases]);
   const filteredCases = useMemo(
     () => (selectedCategory === "ALL" ? cases : cases.filter((c) => c.category === selectedCategory)),
     [cases, selectedCategory],
@@ -174,69 +274,17 @@ export function EvalCaseExplorer({ cases }: { cases: EvalCaseResult[] }) {
         <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-ink-primary">
           Evaluation Case Explorer ({filteredCases.length})
         </span>
-        <div className="flex flex-wrap gap-1">
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setSelectedCategory(cat)}
-              className={`rounded-[4px] border px-2 py-1 font-mono text-[10.5px] ${
-                selectedCategory === cat
-                  ? "border-cite bg-cite/15 text-cite"
-                  : "border-subtle bg-canvas text-ink-secondary"
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
+        <FilterChipBar options={categories} selected={selectedCategory} onSelect={setSelectedCategory} />
       </div>
       <div className="divide-y divide-subtle">
-        {filteredCases.map((c) => {
-          const expanded = expandedCaseId === c.id;
-          return (
-            <div key={c.id} className="text-[12px]">
-              <button
-                type="button"
-                onClick={() => setExpandedCaseId(expanded ? null : c.id)}
-                className="w-full px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-elevated/60 text-left"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {expanded ? (
-                    <ChevronDown className="w-4 h-4 text-ink-muted shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-4 h-4 text-ink-muted shrink-0" />
-                  )}
-                  <span className="font-mono text-[10.5px] text-ink-muted shrink-0">{c.id}</span>
-                  <span className="rounded-[4px] border border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary shrink-0">
-                    {c.category}
-                  </span>
-                  <span className="text-ink-primary truncate">{c.query}</span>
-                </div>
-                <div className="flex items-center gap-2 font-mono text-[10.5px] shrink-0">
-                  <span className={c.v1_passed ? "text-active" : "text-restricted"}>
-                    v1: {c.v1_passed ? "PASS" : "FAIL"}
-                  </span>
-                  <span className={c.v4_passed ? "text-active" : "text-restricted"}>
-                    v4: {c.v4_passed ? "PASS" : "FAIL"}
-                  </span>
-                </div>
-              </button>
-              {expanded && (
-                <div className="bg-canvas/70 px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-3 border-t border-subtle font-mono text-[11px]">
-                  <div className="rounded-[4px] border border-subtle bg-surface p-2.5">
-                    <div className="text-ink-muted mb-1">v1 Baseline</div>
-                    <div className="text-ink-secondary">{c.v1_reason || "-"}</div>
-                  </div>
-                  <div className="rounded-[4px] border border-subtle bg-surface p-2.5">
-                    <div className="text-ink-muted mb-1">v4 Production</div>
-                    <div className="text-ink-primary">{c.v4_reason || "-"}</div>
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {filteredCases.map((c) => (
+          <EvalCaseRow
+            key={c.id}
+            item={c}
+            expanded={expandedCaseId === c.id}
+            onToggle={() => setExpandedCaseId(expandedCaseId === c.id ? null : c.id)}
+          />
+        ))}
       </div>
     </section>
   );

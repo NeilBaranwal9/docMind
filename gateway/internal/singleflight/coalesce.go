@@ -20,11 +20,11 @@ func New[T any]() *Coalescer[T] {
 // It returns the result, whether the caller coalesced onto another flight (follower), and any error.
 func (c *Coalescer[T]) Do(key string, fn func() (T, error)) (result T, coalesced bool, err error) {
 	var ran atomic.Bool
-	val, callErr, _ := c.group.Do(key, func() (any, error) {
+	val, callErr, shared := c.group.Do(key, func() (any, error) {
 		ran.Store(true)
 		return fn()
 	})
-	isFollower := !ran.Load()
+	isFollower := shared && !ran.Load()
 	if callErr != nil {
 		var zero T
 		return zero, isFollower, callErr

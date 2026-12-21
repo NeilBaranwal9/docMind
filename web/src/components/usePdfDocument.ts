@@ -8,6 +8,37 @@ import {
   isBenignPdfTeardownError,
 } from "@/components/pdfViewerUtils";
 
+async function fetchPdfProxy(token: string, activeDocId: string) {
+  const [pdfjsLib, bytes] = await Promise.all([
+    import("pdfjs-dist"),
+    fetchDocumentPdfBytes(token, activeDocId),
+  ]);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+  return pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
+}
+
+function swapActiveProxy(
+  proxyRef: React.MutableRefObject<import("pdfjs-dist").PDFDocumentProxy | null>,
+  taskRef: React.MutableRefObject<import("pdfjs-dist").RenderTask | null>,
+  nextProxy: import("pdfjs-dist").PDFDocumentProxy,
+): void {
+  cancelRenderTask(taskRef);
+  const prevProxy = proxyRef.current;
+  proxyRef.current = nextProxy;
+  if (prevProxy && prevProxy !== nextProxy) destroyProxyDeferred(prevProxy);
+}
+
+function handlePdfLoadError(
+  err: unknown,
+  isStale: () => boolean,
+  onErr: (msg: string) => void,
+  onClear: () => void,
+): void {
+  if (isStale() || isBenignPdfTeardownError(err)) return;
+  onErr(err instanceof Error ? err.message : "Failed to load PDF");
+  onClear();
+}
+
 export function usePdfDocumentProxy(token: string | null, activeDocId: string | null) {
   const activeProxyRef = useRef<import("pdfjs-dist").PDFDocumentProxy | null>(null);
   const activeRenderTaskRef = useRef<import("pdfjs-dist").RenderTask | null>(null);
@@ -31,28 +62,13 @@ export function usePdfDocumentProxy(token: string | null, activeDocId: string | 
       setLoadingPdf(true);
       setPdfError(null);
       try {
-        const [pdfjsLib, bytes] = await Promise.all([
-          import("pdfjs-dist"),
-          fetchDocumentPdfBytes(token, activeDocId),
-        ]);
-        if (isStale()) return;
-        pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-        const nextProxy = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
-        if (isStale()) {
-          void nextProxy.destroy().catch(() => {});
-          return;
-        }
-        cancelRenderTask(activeRenderTaskRef);
-        const prevProxy = activeProxyRef.current;
-        activeProxyRef.current = nextProxy;
+        const nextProxy = await fetchPdfProxy(token, activeDocId);
+        if (isStale()) return void nextProxy.destroy().catch(() => {});
+        swapActiveProxy(activeProxyRef, activeRenderTaskRef, nextProxy);
         setPdfDoc(nextProxy);
         setPageCount(nextProxy.numPages);
-        if (prevProxy && prevProxy !== nextProxy) destroyProxyDeferred(prevProxy);
       } catch (err) {
-        if (!isStale() && !isBenignPdfTeardownError(err)) {
-          setPdfError(err instanceof Error ? err.message : "Failed to load PDF");
-          setPdfDoc(null);
-        }
+        handlePdfLoadError(err, isStale, setPdfError, () => setPdfDoc(null));
       } finally {
         if (!isStale()) setLoadingPdf(false);
       }

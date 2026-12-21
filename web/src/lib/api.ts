@@ -133,6 +133,33 @@ function drainSSEBuffer(buffer: string, handlers: StreamQueryHandlers): string {
   return rest;
 }
 
+function emitRemainingBuffer(buffer: string, handlers: StreamQueryHandlers): void {
+  if (!buffer.trim()) return;
+  const parsed = parseSSEFrame(buffer);
+  if (parsed) emitParsedEvent(parsed.eventName, parsed.payload, handlers);
+}
+
+async function consumeSSEStream(body: ReadableStream<Uint8Array>, handlers: StreamQueryHandlers): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer = drainSSEBuffer(buffer + decoder.decode(value, { stream: true }), handlers);
+  }
+  emitRemainingBuffer(buffer, handlers);
+}
+
+function buildStreamHeaders(token: string, bypassCache: boolean): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+  };
+  if (bypassCache) headers["X-DocMind-Bypass-Cache"] = "true";
+  return headers;
+}
+
 export async function streamQuery(
   params: {
     token: string;
@@ -145,15 +172,9 @@ export async function streamQuery(
   },
   handlers: StreamQueryHandlers,
 ): Promise<void> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${params.token}`,
-  };
-  if (params.bypassCache) headers["X-DocMind-Bypass-Cache"] = "true";
-
   const resp = await fetch("/api/query", {
     method: "POST",
-    headers,
+    headers: buildStreamHeaders(params.token, params.bypassCache),
     body: JSON.stringify({
       query: params.query,
       as_of_date: params.asOfDate,
@@ -163,23 +184,10 @@ export async function streamQuery(
     }),
     signal: params.signal,
   });
-
   if (!resp.ok || !resp.body) {
     const msg = resp.ok ? "Empty SSE response stream from gateway" : await parseErrorMessage(resp);
     handlers.onError?.(msg);
     throw new Error(msg);
   }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer = drainSSEBuffer(buffer + decoder.decode(value, { stream: true }), handlers);
-  }
-  if (buffer.trim()) {
-    const parsed = parseSSEFrame(buffer);
-    if (parsed) emitParsedEvent(parsed.eventName, parsed.payload, handlers);
-  }
+  await consumeSSEStream(resp.body, handlers);
 }

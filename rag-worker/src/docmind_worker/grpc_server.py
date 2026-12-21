@@ -309,11 +309,52 @@ class RagWorkerServicer(docmind_pb2_grpc.RagWorkerServicer):
         )
         return search_out, ranked, kept, rerank_ms, supersession
 
-    async def QueryStream(self, request: docmind_pb2.QueryRequest, context: grpc.aio.ServicerContext) -> AsyncIterator[docmind_pb2.QueryEvent]:
+    def _normalize_query_params(self, request: docmind_pb2.QueryRequest) -> tuple[str, int, str]:
         tenant_id = request.tenant_id.strip() or self._settings.tenant_id
-        user_role, query_text, as_of_date = await _validate_query_request(request, context)
         top_k = int(request.top_k) if request.top_k > 0 else self._settings.rerank_top_k
         ablation_mode = request.ablation_mode.strip() or "full"
+        return tenant_id, top_k, ablation_mode
+
+    async def _stream_verified_synthesis(
+        self,
+        *,
+        request: docmind_pb2.QueryRequest,
+        context: grpc.aio.ServicerContext,
+        query_text: str,
+        user_role: str,
+        as_of_iso: str,
+        citations: list[CitationItem],
+        xray: list[docmind_pb2.XRayCandidate],
+        sup_proto: docmind_pb2.SupersessionAlert,
+        supersession: SupersessionAlertResult,
+        search_out: HybridSearchOutput,
+        embed_ms: float,
+        rerank_ms: float,
+        top_score: float,
+    ) -> AsyncIterator[docmind_pb2.QueryEvent]:
+        yield docmind_pb2.QueryEvent(stage=docmind_pb2.StageUpdate(stage="synthesize", detail=self._llm.model_name, elapsed_ms=0.0))
+        llm_ttft_ms = llm_total_ms = 0.0
+        final_ver: VerificationResult | None = None
+        async for delta, ttft, total, ver_opt in self._stream_llm_synthesis(
+            request, context, query_text, user_role, as_of_iso, citations, supersession, top_score
+        ):
+            llm_ttft_ms = ttft
+            if delta is not None:
+                yield docmind_pb2.QueryEvent(token=docmind_pb2.TokenChunk(delta=delta))
+            else:
+                llm_total_ms, final_ver = total, ver_opt
+        assert final_ver is not None
+        yield docmind_pb2.QueryEvent(stage=docmind_pb2.StageUpdate(stage="verify", detail=f"{final_ver.supported_claims}/{final_ver.total_claims} claims verified", elapsed_ms=0.0))
+        QUERIES_TOTAL.labels(role=user_role, abstained="true" if final_ver.abstained else "false").inc()
+        yield _build_metadata_event(
+            citations=citations, xray=xray, sup_proto=sup_proto, search_out=search_out, user_role=user_role,
+            embed_ms=embed_ms, rerank_ms=rerank_ms, llm_ttft_ms=llm_ttft_ms, llm_total_ms=llm_total_ms,
+            model_name=self._llm.model_name, superseded_count=len(supersession.superseded_xray), ver=final_ver,
+        )
+
+    async def QueryStream(self, request: docmind_pb2.QueryRequest, context: grpc.aio.ServicerContext) -> AsyncIterator[docmind_pb2.QueryEvent]:
+        user_role, query_text, as_of_date = await _validate_query_request(request, context)
+        tenant_id, top_k, ablation_mode = self._normalize_query_params(request)
 
         query_vec, embed_ms = await self._resolve_query_vector(request, query_text)
         STAGE_LATENCY_MS.labels(stage="embed").observe(embed_ms)
@@ -343,27 +384,12 @@ class RagWorkerServicer(docmind_pb2_grpc.RagWorkerServicer):
                 yield ev
             return
 
-        citations = build_citations(kept)
-        yield docmind_pb2.QueryEvent(stage=docmind_pb2.StageUpdate(stage="synthesize", detail=self._llm.model_name, elapsed_ms=0.0))
-        llm_ttft_ms = llm_total_ms = 0.0
-        final_ver: VerificationResult | None = None
-        async for delta, ttft, total, ver_opt in self._stream_llm_synthesis(
-            request, context, query_text, user_role, as_of_date.isoformat(), citations, supersession, top_score
+        async for ev in self._stream_verified_synthesis(
+            request=request, context=context, query_text=query_text, user_role=user_role,
+            as_of_iso=as_of_date.isoformat(), citations=build_citations(kept), xray=xray, sup_proto=sup_proto,
+            supersession=supersession, search_out=search_out, embed_ms=embed_ms, rerank_ms=rerank_ms, top_score=top_score,
         ):
-            llm_ttft_ms = ttft
-            if delta is not None:
-                yield docmind_pb2.QueryEvent(token=docmind_pb2.TokenChunk(delta=delta))
-            else:
-                llm_total_ms, final_ver = total, ver_opt
-
-        assert final_ver is not None
-        yield docmind_pb2.QueryEvent(stage=docmind_pb2.StageUpdate(stage="verify", detail=f"{final_ver.supported_claims}/{final_ver.total_claims} claims verified", elapsed_ms=0.0))
-        QUERIES_TOTAL.labels(role=user_role, abstained="true" if final_ver.abstained else "false").inc()
-        yield _build_metadata_event(
-            citations=citations, xray=xray, sup_proto=sup_proto, search_out=search_out, user_role=user_role,
-            embed_ms=embed_ms, rerank_ms=rerank_ms, llm_ttft_ms=llm_ttft_ms, llm_total_ms=llm_total_ms,
-            model_name=self._llm.model_name, superseded_count=len(supersession.superseded_xray), ver=final_ver,
-        )
+            yield ev
 
     async def EmbedText(self, request: docmind_pb2.EmbedRequest, context: grpc.aio.ServicerContext) -> docmind_pb2.EmbedResponse:
         text = request.text.strip()

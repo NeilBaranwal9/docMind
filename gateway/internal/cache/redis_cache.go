@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
@@ -364,18 +366,23 @@ func (c *RedisCache) GetAuditSnapshot(ctx context.Context) (*AuditSnapshot, erro
 	return &AuditSnapshot{StatsByRole: stats, ActiveKeys: keys}, nil
 }
 
+func (c *RedisCache) getInt64Stat(ctx context.Context, key string) int64 {
+	val, err := c.client.Get(ctx, key).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		log.Printf("redis stat read %s: %v", key, err)
+	}
+	return val
+}
+
 func (c *RedisCache) collectRoleStats(ctx context.Context) map[string]RoleCacheStats {
 	roles := []string{"engineering", "legal", "executive"}
 	stats := make(map[string]RoleCacheStats, len(roles))
 	for _, role := range roles {
-		exactHits, _ := c.client.Get(ctx, StatsKey(role, "exact_hit")).Int64()
-		semHits, _ := c.client.Get(ctx, StatsKey(role, "semantic_hit")).Int64()
-		misses, _ := c.client.Get(ctx, StatsKey(role, "miss")).Int64()
 		stats[role] = RoleCacheStats{
 			Role:        role,
-			ExactHits:   exactHits,
-			SemanticHit: semHits,
-			Misses:      misses,
+			ExactHits:   c.getInt64Stat(ctx, StatsKey(role, "exact_hit")),
+			SemanticHit: c.getInt64Stat(ctx, StatsKey(role, "semantic_hit")),
+			Misses:      c.getInt64Stat(ctx, StatsKey(role, "miss")),
 		}
 	}
 	return stats
@@ -409,10 +416,18 @@ func (c *RedisCache) buildKeyMetadata(ctx context.Context, key string) KeyMetada
 		meta.AsOfDate = parts[4]
 		if parts[1] == "sem" {
 			meta.Tier = "SEMANTIC"
-			meta.EntryCount, _ = c.client.LLen(ctx, key).Result()
+			count, err := c.client.LLen(ctx, key).Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				log.Printf("redis llen %s: %v", key, err)
+			}
+			meta.EntryCount = count
 		}
 	}
-	ttlDur, _ := c.client.TTL(ctx, key).Result()
+	ttlDur, err := c.client.TTL(ctx, key).Result()
+	if err != nil {
+		log.Printf("redis ttl %s: %v", key, err)
+		return meta
+	}
 	if ttlSec := int64(ttlDur / time.Second); ttlSec >= 0 {
 		meta.TTLSeconds = ttlSec
 	}

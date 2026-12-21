@@ -17,6 +17,55 @@ interface PdfBoundingViewerProps {
   onSelectDocument: (doc: DocumentRecord) => void;
 }
 
+function runPageRenderEffect(
+  state: ReturnType<typeof usePdfDocumentProxy>,
+  canvas: HTMLCanvasElement,
+  highlightRef: React.RefObject<HTMLDivElement | null>,
+  pageNumber: number,
+  zoom: number,
+  isStale: () => boolean,
+  onDims: (dims: { width: number; height: number }) => void,
+) {
+  const doc = state.pdfDoc;
+  if (!doc) return;
+  renderPdfPageToCanvas({ doc, pageNumber, zoom, canvas, activeRenderTaskRef: state.activeRenderTaskRef, isStale, onDims })
+    .then((fresh) => {
+      if (fresh && highlightRef.current) highlightRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+    })
+    .catch((err) => {
+      if (!isStale() && !isBenignPdfTeardownError(err)) {
+        state.setPdfError(err instanceof Error ? err.message : "Failed to render PDF page");
+      }
+    });
+}
+
+function isReadyToRender(state: ReturnType<typeof usePdfDocumentProxy>, canvas: HTMLCanvasElement | null): canvas is HTMLCanvasElement {
+  if (!state.pdfDoc || !canvas) return false;
+  return !state.activeProxyRef.current || state.pdfDoc === state.activeProxyRef.current;
+}
+
+function usePdfPageRender(
+  state: ReturnType<typeof usePdfDocumentProxy>,
+  canvasRef: React.RefObject<HTMLCanvasElement | null>,
+  highlightRef: React.RefObject<HTMLDivElement | null>,
+  pageNumber: number,
+  zoom: number,
+  bboxKey: unknown,
+  onDims: (dims: { width: number; height: number }) => void,
+) {
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isReadyToRender(state, canvas)) return;
+    let cancelled = false;
+    const renderGen = state.loadGenRef.current;
+    const isStale = () => cancelled || renderGen !== state.loadGenRef.current;
+    runPageRenderEffect(state, canvas, highlightRef, pageNumber, zoom, isStale, onDims);
+    return () => {
+      cancelled = true;
+    };
+  }, [state.pdfDoc, pageNumber, zoom, bboxKey]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+
 export function PdfBoundingViewer({
   selection,
   citations,
@@ -39,33 +88,11 @@ export function PdfBoundingViewer({
     setPageNumber(selection?.pageNumber ?? 1);
   }, [selection?.documentId, selection?.pageNumber, selection?.citationIndex]);
 
-  useEffect(() => {
-    const doc = state.pdfDoc;
-    const canvas = canvasRef.current;
-    if (!doc || !canvas) return;
-    if (state.activeProxyRef.current && doc !== state.activeProxyRef.current) return;
-    let cancelled = false;
-    const renderGen = state.loadGenRef.current;
-    const isStale = () => cancelled || renderGen !== state.loadGenRef.current;
+  usePdfPageRender(state, canvasRef, highlightRef, pageNumber, zoom, selection?.bbox, setCanvasDims);
 
-    renderPdfPageToCanvas({ doc, pageNumber, zoom, canvas, activeRenderTaskRef: state.activeRenderTaskRef, isStale, onDims: setCanvasDims })
-      .then((fresh) => {
-        if (fresh && highlightRef.current) highlightRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
-      })
-      .catch((err) => {
-        if (!isStale() && !isBenignPdfTeardownError(err)) {
-          state.setPdfError(err instanceof Error ? err.message : "Failed to render PDF page");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [state.pdfDoc, pageNumber, zoom, selection?.bbox]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const showHighlight =
-    Boolean(selection?.bbox) &&
-    selection?.documentId === activeDocId &&
-    selection?.pageNumber === pageNumber;
+  const showHighlight = Boolean(
+    selection?.bbox && selection.documentId === activeDocId && selection.pageNumber === pageNumber,
+  );
 
   return (
     <div className="flex flex-col h-full bg-[#07090C] min-w-0">

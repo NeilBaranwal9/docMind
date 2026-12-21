@@ -8,25 +8,30 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+func assertRoleTokenRoundTrip(t *testing.T, svc *Service, role string) {
+	t.Helper()
+	resp, err := svc.IssueRoleToken(role)
+	if err != nil {
+		t.Fatalf("IssueRoleToken(%q) unexpected error: %v", role, err)
+	}
+	if resp.Role != role || resp.TenantID != "meridian" || resp.Token == "" {
+		t.Fatalf("unexpected token response: %+v", resp)
+	}
+	claims, err := svc.VerifyToken(resp.Token)
+	if err != nil {
+		t.Fatalf("VerifyToken(%q) unexpected error: %v", role, err)
+	}
+	if claims.Role != role || claims.TenantID != "meridian" {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+}
+
 func TestIssueAndVerifyRoleToken(t *testing.T) {
 	svc := NewService("super-secret-signing-key-32-bytes!", "docmind-gateway", "meridian", time.Hour)
-
 	for _, role := range []string{"engineering", "legal", "executive"} {
-		resp, err := svc.IssueRoleToken(role)
-		if err != nil {
-			t.Fatalf("IssueRoleToken(%q) unexpected error: %v", role, err)
-		}
-		if resp.Role != role || resp.TenantID != "meridian" || resp.Token == "" {
-			t.Fatalf("unexpected token response: %+v", resp)
-		}
-
-		claims, err := svc.VerifyToken(resp.Token)
-		if err != nil {
-			t.Fatalf("VerifyToken(%q) unexpected error: %v", role, err)
-		}
-		if claims.Role != role || claims.TenantID != "meridian" {
-			t.Fatalf("unexpected claims: %+v", claims)
-		}
+		t.Run(role, func(t *testing.T) {
+			assertRoleTokenRoundTrip(t, svc, role)
+		})
 	}
 }
 

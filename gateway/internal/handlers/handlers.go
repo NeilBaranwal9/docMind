@@ -155,6 +155,35 @@ type sseMetadataEnvelope struct {
 	TotalLatencyMS          float64 `json:"total_latency_ms"`
 }
 
+func defaultStr(raw, fallback string) string {
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		return trimmed
+	}
+	return fallback
+}
+
+func resolveAsOfDate(raw string) (string, error) {
+	asOf := defaultStr(raw, time.Now().UTC().Format("2006-01-02"))
+	if _, err := time.Parse("2006-01-02", asOf); err != nil {
+		return "", errors.New("as_of_date must be YYYY-MM-DD")
+	}
+	return asOf, nil
+}
+
+func resolveTopK(raw int32) int32 {
+	if raw > 0 {
+		return raw
+	}
+	return 5
+}
+
+func resolveCacheDate(asOf string, retrievalOnly bool) string {
+	if retrievalOnly {
+		return asOf + ":ret"
+	}
+	return asOf
+}
+
 func parseAndValidateQuery(r *http.Request, claims *auth.Claims) (*validatedQuery, error) {
 	var req queryRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -164,36 +193,21 @@ func parseAndValidateQuery(r *http.Request, claims *auth.Claims) (*validatedQuer
 	if queryText == "" {
 		return nil, errors.New("query is required")
 	}
-	asOf := strings.TrimSpace(req.AsOfDate)
-	if asOf == "" {
-		asOf = time.Now().UTC().Format("2006-01-02")
-	}
-	if _, err := time.Parse("2006-01-02", asOf); err != nil {
-		return nil, errors.New("as_of_date must be YYYY-MM-DD")
-	}
-	topK := req.TopK
-	if topK <= 0 {
-		topK = 5
-	}
-	ablationMode := strings.TrimSpace(req.AblationMode)
-	if ablationMode == "" {
-		ablationMode = "full"
-	}
-	cacheDate := asOf
-	if req.RetrievalOnly {
-		cacheDate = asOf + ":ret"
+	asOf, err := resolveAsOfDate(req.AsOfDate)
+	if err != nil {
+		return nil, err
 	}
 	bypassHeader := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-DocMind-Bypass-Cache")), "true")
 	return &validatedQuery{
 		queryText:     queryText,
 		asOf:          asOf,
-		topK:          topK,
-		ablationMode:  ablationMode,
+		topK:          resolveTopK(req.TopK),
+		ablationMode:  defaultStr(req.AblationMode, "full"),
 		bypassCache:   req.BypassCache || bypassHeader,
 		retrievalOnly: req.RetrievalOnly,
 		tenantID:      claims.TenantID,
 		role:          claims.Role,
-		scope:         cache.CacheScope{Tenant: claims.TenantID, Role: claims.Role, AsOfDate: cacheDate},
+		scope:         cache.CacheScope{Tenant: claims.TenantID, Role: claims.Role, AsOfDate: resolveCacheDate(asOf, req.RetrievalOnly)},
 	}, nil
 }
 
@@ -516,45 +530,75 @@ func (s *Server) streamSafePDFFile(w http.ResponseWriter, filename string) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "PDF artifact not found on storage volume"})
 		return
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			log.Printf("close pdf %s: %v", safeFile, cerr)
+		}
+	}()
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeFile))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	if _, err := io.Copy(w, f); err != nil {
+		log.Printf("stream pdf %s: %v", safeFile, err)
+	}
+}
+
+func readUploadedPDF(r *http.Request) ([]byte, string, error) {
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return nil, "", errors.New("file field is required")
+	}
+	defer func() {
+		if cerr := file.Close(); cerr != nil {
+			log.Printf("close upload file: %v", cerr)
+		}
+	}()
+	pdfBytes, err := io.ReadAll(io.LimitReader(file, 32<<20))
+	if err != nil {
+		return nil, "", errors.New("failed to read PDF bytes")
+	}
+	if !bytes.HasPrefix(pdfBytes, []byte("%PDF")) {
+		return nil, "", errors.New("uploaded file must be a valid PDF")
+	}
+	return pdfBytes, filepath.Base(header.Filename), nil
+}
+
+func validateIngestRequest(req *pb.IngestRequest) error {
+	required := []string{req.DocCode, req.Version, req.Title, req.EffectiveFrom}
+	for _, field := range required {
+		if field == "" {
+			return errors.New("doc_code, version, title, effective_from, and access_roles are required")
+		}
+	}
+	if len(req.AccessRoles) == 0 {
+		return errors.New("doc_code, version, title, effective_from, and access_roles are required")
+	}
+	return nil
 }
 
 func parseUploadRequest(r *http.Request, tenantID string) (*pb.IngestRequest, error) {
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		return nil, fmt.Errorf("invalid multipart form: %w", err)
 	}
-	file, header, err := r.FormFile("file")
+	pdfBytes, filename, err := readUploadedPDF(r)
 	if err != nil {
-		return nil, errors.New("file field is required")
+		return nil, err
 	}
-	defer func() { _ = file.Close() }()
-	pdfBytes, err := io.ReadAll(io.LimitReader(file, 32<<20))
-	if err != nil {
-		return nil, errors.New("failed to read PDF bytes")
-	}
-	if !bytes.HasPrefix(pdfBytes, []byte("%PDF")) {
-		return nil, errors.New("uploaded file must be a valid PDF")
-	}
-	accessRoles := splitLowerCSV(r.FormValue("access_roles"))
 	req := &pb.IngestRequest{
 		TenantId:        tenantID,
 		DocCode:         strings.TrimSpace(r.FormValue("doc_code")),
 		Version:         strings.TrimSpace(r.FormValue("version")),
 		Title:           strings.TrimSpace(r.FormValue("title")),
 		Category:        strings.TrimSpace(r.FormValue("category")),
-		AccessRoles:     accessRoles,
+		AccessRoles:     splitLowerCSV(r.FormValue("access_roles")),
 		EffectiveFrom:   strings.TrimSpace(r.FormValue("effective_from")),
 		EffectiveTo:     strings.TrimSpace(r.FormValue("effective_to")),
 		SupersedesDocId: strings.TrimSpace(r.FormValue("supersedes_doc_id")),
-		Filename:        filepath.Base(header.Filename),
+		Filename:        filename,
 		PdfBytes:        pdfBytes,
 	}
-	if req.DocCode == "" || req.Version == "" || req.Title == "" || req.EffectiveFrom == "" || len(req.AccessRoles) == 0 {
-		return nil, errors.New("doc_code, version, title, effective_from, and access_roles are required")
+	if err := validateIngestRequest(req); err != nil {
+		return nil, err
 	}
 	return req, nil
 }
@@ -634,7 +678,11 @@ func (s *Server) Diff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeDiffError(w http.ResponseWriter, role string, err error) {
-	st, _ := status.FromError(err)
+	st, ok := status.FromError(err)
+	if !ok {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
 	switch st.Code() {
 	case codes.PermissionDenied:
 		s.metrics.RLSDenialsTotal.WithLabelValues("policy_diff", role).Inc()
@@ -690,7 +738,9 @@ func (s *Server) Evals(w http.ResponseWriter, r *http.Request) {
 	}
 	var cases any = []any{}
 	if casesBytes, err := os.ReadFile(casesPath); err == nil {
-		_ = json.Unmarshal(casesBytes, &cases)
+		if err := json.Unmarshal(casesBytes, &cases); err != nil {
+			log.Printf("parse evals cases json: %v", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "summary": summary, "cases": cases})
 }
@@ -721,7 +771,9 @@ func (s *Server) Audit(w http.ResponseWriter, r *http.Request) {
 	var k6Summary any
 	k6Path := filepath.Join(s.cfg.LoadtestResultsDir, "k6_summary.json")
 	if raw, err := os.ReadFile(k6Path); err == nil {
-		_ = json.Unmarshal(raw, &k6Summary)
+		if err := json.Unmarshal(raw, &k6Summary); err != nil {
+			log.Printf("parse k6 summary json: %v", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"audit_logs": logs,
@@ -750,7 +802,9 @@ func mapCitations(items []*pb.Citation) []cache.CitationDTO {
 	out := make([]cache.CitationDTO, 0, len(items))
 	for _, c := range items {
 		var bbox any
-		_ = json.Unmarshal([]byte(c.BboxJson), &bbox)
+		if err := json.Unmarshal([]byte(c.BboxJson), &bbox); err != nil {
+			log.Printf("parse citation bbox json: %v", err)
+		}
 		out = append(out, cache.CitationDTO{
 			Index:         c.Index,
 			ChunkID:       c.ChunkId,
@@ -775,7 +829,9 @@ func mapXRay(items []*pb.XRayCandidate) []cache.XRayCandidateDTO {
 	out := make([]cache.XRayCandidateDTO, 0, len(items))
 	for _, x := range items {
 		var bbox any
-		_ = json.Unmarshal([]byte(x.BboxJson), &bbox)
+		if err := json.Unmarshal([]byte(x.BboxJson), &bbox); err != nil {
+			log.Printf("parse xray bbox json: %v", err)
+		}
 		out = append(out, cache.XRayCandidateDTO{
 			ChunkID:       x.ChunkId,
 			DocumentID:    x.DocumentId,
@@ -858,12 +914,16 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, event string, data an
 	if err != nil {
 		encoded = []byte(`{"error":"marshal failure"}`)
 	}
-	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, encoded)
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
+		log.Printf("write sse event %s: %v", event, err)
+	}
 	flusher.Flush()
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(data)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Printf("encode json response: %v", err)
+	}
 }

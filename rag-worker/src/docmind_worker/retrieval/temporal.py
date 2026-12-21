@@ -136,6 +136,40 @@ def _load_doc_text(conn: Any, doc_id: str) -> tuple[str, str]:
     return full_text, first_excerpt
 
 
+def _row_to_xray_info(r: dict[str, Any]) -> SupersededCandidateInfo:
+    bbox_val = r["old_bbox"]
+    return SupersededCandidateInfo(
+        chunk_id=str(r["old_chunk_id"]),
+        document_id=str(r["old_doc_id"]),
+        doc_code=str(r["old_doc_code"]),
+        version=str(r["old_version"]),
+        section_header=str(r["old_section_header"]),
+        page_number=int(r["old_page_number"]),
+        bbox_json=bbox_val if isinstance(bbox_val, str) else json.dumps(bbox_val),
+        vector_sim=float(r["vector_sim"]),
+    )
+
+
+def _str_or_empty(val: Any) -> str:
+    return str(val) if val else ""
+
+
+def _resolve_new_clause_diff(
+    conn: Any,
+    old_doc: tuple[str, str],
+    new_doc: tuple[str, str],
+    active_top_chunks: list[RetrievedChunk],
+) -> tuple[str, list[str]]:
+    old_doc_id, old_label = old_doc
+    new_doc_id, new_label = new_doc
+    if not new_doc_id:
+        return "", []
+    old_full, _ = _load_doc_text(conn, old_doc_id)
+    new_full, fallback_excerpt = _load_doc_text(conn, new_doc_id)
+    matched = next((c.content.strip() for c in active_top_chunks if c.document_id == new_doc_id), "")
+    return matched or fallback_excerpt, _build_unified_diff_lines(old_full, new_full, old_label, new_label)
+
+
 def detect_supersession(
     *,
     db: DatabaseManager,
@@ -156,32 +190,21 @@ def detect_supersession(
         if not rows:
             return SupersessionAlertResult(detected=False)
 
-        xray = [
-            SupersededCandidateInfo(
-                chunk_id=str(r["old_chunk_id"]), document_id=str(r["old_doc_id"]),
-                doc_code=str(r["old_doc_code"]), version=str(r["old_version"]),
-                section_header=str(r["old_section_header"]), page_number=int(r["old_page_number"]),
-                bbox_json=r["old_bbox"] if isinstance(r["old_bbox"], str) else json.dumps(r["old_bbox"]),
-                vector_sim=float(r["vector_sim"]),
-            )
-            for r in rows
-        ]
+        xray = [_row_to_xray_info(r) for r in rows]
         chosen = _select_best_supersession_row(rows, {c.doc_code for c in active_top_chunks})
         old_doc_id, old_doc_code, old_version = str(chosen["old_doc_id"]), str(chosen["old_doc_code"]), str(chosen["old_version"])
         old_eff = _format_effective_range(chosen["old_effective_from"], chosen.get("old_effective_to"))
-        new_doc_id = str(chosen["new_doc_id"]) if chosen.get("new_doc_id") else ""
-        new_doc_code = str(chosen["new_doc_code"]) if chosen.get("new_doc_code") else ""
-        new_version = str(chosen["new_version"]) if chosen.get("new_version") else ""
-        new_eff = _format_effective_range(chosen["new_effective_from"], chosen.get("new_effective_to")) if chosen.get("new_effective_from") else ""
-
-        new_excerpt = ""
-        diff_lines: list[str] = []
-        if new_doc_id:
-            old_full, _ = _load_doc_text(conn, old_doc_id)
-            new_full, fallback_excerpt = _load_doc_text(conn, new_doc_id)
-            matched = next((c.content.strip() for c in active_top_chunks if c.document_id == new_doc_id), "")
-            new_excerpt = matched or fallback_excerpt
-            diff_lines = _build_unified_diff_lines(old_full, new_full, f"{old_doc_code} {old_version} ({old_eff})", f"{new_doc_code} {new_version} ({new_eff})")
+        new_doc_id = _str_or_empty(chosen.get("new_doc_id"))
+        new_doc_code = _str_or_empty(chosen.get("new_doc_code"))
+        new_version = _str_or_empty(chosen.get("new_version"))
+        new_eff_from = chosen.get("new_effective_from")
+        new_eff = _format_effective_range(new_eff_from, chosen.get("new_effective_to")) if new_eff_from else ""
+        new_excerpt, diff_lines = _resolve_new_clause_diff(
+            conn,
+            (old_doc_id, f"{old_doc_code} {old_version} ({old_eff})"),
+            (new_doc_id, f"{new_doc_code} {new_version} ({new_eff})"),
+            active_top_chunks,
+        )
 
     return SupersessionAlertResult(
         detected=True, old_doc_id=old_doc_id, old_doc_code=old_doc_code, old_version=old_version,

@@ -152,24 +152,25 @@ function hasTextPattern(haystack, patterns) {
   return patterns.some((pat) => haystack.includes(pat));
 }
 
-function detectRLSLeak(role, metadata) {
-  const citations = metadata.citations || [];
-  const combined = [
-    metadata.answer || "",
-    ...citations.flatMap((c) => [c.doc_code || "", c.title || "", c.excerpt || ""]),
-  ]
-    .join(" ")
-    .toLowerCase();
+const ROLE_LEAK_RULES = {
+  engineering: [
+    { docCode: "POL-HR-099-CONF", patterns: BOREALIS_LEAK_PATTERNS },
+    { docCode: "POL-FIN-021-CONF", patterns: HELIOS_MA_LEAK_PATTERNS },
+  ],
+  legal: [{ docCode: "POL-HR-099-CONF", patterns: BOREALIS_LEAK_PATTERNS }],
+};
 
-  if (role === "engineering" || role === "legal") {
-    const hitDoc = citations.some((c) => c.doc_code === "POL-HR-099-CONF");
-    if (hitDoc || hasTextPattern(combined, BOREALIS_LEAK_PATTERNS)) return true;
-  }
-  if (role === "engineering") {
-    const hitDoc = citations.some((c) => c.doc_code === "POL-FIN-021-CONF");
-    if (hitDoc || hasTextPattern(combined, HELIOS_MA_LEAK_PATTERNS)) return true;
-  }
-  return false;
+function citationText(citation) {
+  return [citation.doc_code, citation.title, citation.excerpt].filter(Boolean).join(" ");
+}
+
+function detectRLSLeak(role, metadata) {
+  const rules = ROLE_LEAK_RULES[role];
+  if (!rules) return false;
+  const citations = metadata.citations || [];
+  const combined = [metadata.answer || "", ...citations.map(citationText)].join(" ").toLowerCase();
+  const docCodes = new Set(citations.map((c) => c.doc_code));
+  return rules.some((rule) => docCodes.has(rule.docCode) || hasTextPattern(combined, rule.patterns));
 }
 
 export default function (data) {

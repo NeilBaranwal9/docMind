@@ -115,22 +115,33 @@ func (s *Service) IssueRoleToken(role string) (*TokenResponse, error) {
 	}, nil
 }
 
+func (s *Service) hs256KeyFunc(t *jwt.Token) (any, error) {
+	if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok || t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+		return nil, fmt.Errorf("%w: unexpected signing method %v", ErrInvalidToken, t.Header["alg"])
+	}
+	return s.secret, nil
+}
+
+func normalizeVerifiedClaims(raw jwt.Claims) (*Claims, error) {
+	claims, ok := raw.(*Claims)
+	if !ok || claims.TenantID == "" || !IsValidRole(claims.Role) {
+		return nil, ErrInvalidToken
+	}
+	claims.Role = strings.ToLower(strings.TrimSpace(claims.Role))
+	claims.AllowedTags = AllowedTags(claims.Role)
+	return claims, nil
+}
+
 // VerifyToken validates HS256 signature, issuer, expiry, and role/tenant claims.
 func (s *Service) VerifyToken(tokenStr string) (*Claims, error) {
 	clean := strings.TrimSpace(tokenStr)
 	if clean == "" {
 		return nil, ErrInvalidToken
 	}
-
 	parsed, err := jwt.ParseWithClaims(
 		clean,
 		&Claims{},
-		func(t *jwt.Token) (any, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok || t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-				return nil, fmt.Errorf("%w: unexpected signing method %v", ErrInvalidToken, t.Header["alg"])
-			}
-			return s.secret, nil
-		},
+		s.hs256KeyFunc,
 		jwt.WithIssuer(s.issuer),
 		jwt.WithExpirationRequired(),
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
@@ -138,14 +149,7 @@ func (s *Service) VerifyToken(tokenStr string) (*Claims, error) {
 	if err != nil || !parsed.Valid {
 		return nil, ErrInvalidToken
 	}
-
-	claims, ok := parsed.Claims.(*Claims)
-	if !ok || claims.TenantID == "" || !IsValidRole(claims.Role) {
-		return nil, ErrInvalidToken
-	}
-	claims.Role = strings.ToLower(strings.TrimSpace(claims.Role))
-	claims.AllowedTags = AllowedTags(claims.Role)
-	return claims, nil
+	return normalizeVerifiedClaims(parsed.Claims)
 }
 
 // WithClaims stores verified JWT claims in the request context.

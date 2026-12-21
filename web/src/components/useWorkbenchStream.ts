@@ -29,6 +29,61 @@ function patchBrief(
   return list.map((b) => (b.id === id ? updater(b) : b));
 }
 
+function makeStreamHandlers(
+  id: string,
+  setBriefs: React.Dispatch<React.SetStateAction<BriefEntry[]>>,
+  applyMetadata: (id: string, meta: QueryMetadataEnvelope) => void,
+) {
+  return {
+    onStage: (st: { stage: string; detail?: string }) =>
+      setBriefs((prev) =>
+        patchBrief(prev, id, (b) => ({
+          ...b,
+          stageLabel: st.detail ? `${st.stage}: ${st.detail}` : st.stage,
+        })),
+      ),
+    onToken: (delta: string) =>
+      setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, answer: b.answer + delta }))),
+    onMetadata: (meta: QueryMetadataEnvelope) => applyMetadata(id, meta),
+    onDone: () => setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, streaming: false }))),
+    onError: (msg: string) =>
+      setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, error: msg, streaming: false }))),
+  };
+}
+
+function recordStreamFailure(
+  err: unknown,
+  id: string,
+  setBriefs: React.Dispatch<React.SetStateAction<BriefEntry[]>>,
+): void {
+  if ((err as Error).name === "AbortError") return;
+  const msg = err instanceof Error ? err.message : "Query failed";
+  setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, error: msg, streaming: false })));
+}
+
+function makeInitialBrief(query: string, role: RoleName, asOfDate: string): BriefEntry {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return { id, query, role, asOfDate, answer: "", streaming: true, stageLabel: "connecting", metadata: null, error: null };
+}
+
+function mergeMetadataIntoBrief(brief: BriefEntry, meta: QueryMetadataEnvelope): BriefEntry {
+  return { ...brief, answer: brief.answer || meta.answer, metadata: meta, streaming: false, stageLabel: "complete" };
+}
+
+function buildStreamArgs(
+  params: { token: string | null; asOfDate: string; bypassCache: boolean },
+  query: string,
+  signal: AbortSignal,
+) {
+  return { token: params.token ?? "", query, asOfDate: params.asOfDate, bypassCache: params.bypassCache, signal };
+}
+
+function canStartQuery(rawQuery: string, token: string | null, isStreaming: boolean): string | null {
+  const query = rawQuery.trim();
+  if (!query || !token || isStreaming) return null;
+  return query;
+}
+
 export function useWorkbenchStream(params: {
   token: string | null;
   role: RoleName;
@@ -44,60 +99,31 @@ export function useWorkbenchStream(params: {
   const activeAbortRef = useRef<AbortController | null>(null);
 
   const applyMetadata = useCallback((id: string, meta: QueryMetadataEnvelope) => {
-    setBriefs((prev) =>
-      patchBrief(prev, id, (b) => ({
-        ...b,
-        answer: b.answer || meta.answer,
-        metadata: meta,
-        streaming: false,
-        stageLabel: "complete",
-      })),
-    );
+    setBriefs((prev) => patchBrief(prev, id, (b) => mergeMetadataIntoBrief(b, meta)));
     if (meta.citations.length > 0) setPdfSelection(citationToPdfSelection(meta.citations[0]));
-    const sup = meta.supersession_alert;
-    if (sup.detected && sup.old_doc_id && sup.new_doc_id) {
-      setDiffPair({ oldId: sup.old_doc_id, newId: sup.new_doc_id });
-    }
+    const { detected, old_doc_id: oldId, new_doc_id: newId } = meta.supersession_alert;
+    if (detected && oldId && newId) setDiffPair({ oldId, newId });
   }, []);
 
   const executeQuery = useCallback(
     async (rawQuery: string) => {
-      const query = rawQuery.trim();
-      if (!query || !params.token || isStreaming) return;
+      const query = canStartQuery(rawQuery, params.token, isStreaming);
+      if (!query || !params.token) return;
       activeAbortRef.current?.abort();
       const abort = new AbortController();
       activeAbortRef.current = abort;
-
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const capturedRole = params.role;
-      const capturedDate = params.asOfDate;
-      setBriefs((prev) => [
-        ...prev,
-        { id, query, role: capturedRole, asOfDate: capturedDate, answer: "", streaming: true, stageLabel: "connecting", metadata: null, error: null },
-      ]);
-      setActiveBriefId(id);
+      const entry = makeInitialBrief(query, params.role, params.asOfDate);
+      setBriefs((prev) => [...prev, entry]);
+      setActiveBriefId(entry.id);
       setIsStreaming(true);
-      params.recordExecutedQuery(query, capturedRole, capturedDate);
-
+      params.recordExecutedQuery(query, params.role, params.asOfDate);
       try {
         await streamQuery(
-          { token: params.token, query, asOfDate: capturedDate, bypassCache: params.bypassCache, signal: abort.signal },
-          {
-            onStage: (st) =>
-              setBriefs((prev) =>
-                patchBrief(prev, id, (b) => ({ ...b, stageLabel: `${st.stage}${st.detail ? `: ${st.detail}` : ""}` })),
-              ),
-            onToken: (delta) => setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, answer: b.answer + delta }))),
-            onMetadata: (meta) => applyMetadata(id, meta),
-            onDone: () => setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, streaming: false }))),
-            onError: (msg) => setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, error: msg, streaming: false }))),
-          },
+          buildStreamArgs(params, query, abort.signal),
+          makeStreamHandlers(entry.id, setBriefs, applyMetadata),
         );
       } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          const msg = err instanceof Error ? err.message : "Query failed";
-          setBriefs((prev) => patchBrief(prev, id, (b) => ({ ...b, error: msg, streaming: false })));
-        }
+        recordStreamFailure(err, entry.id, setBriefs);
       } finally {
         setIsStreaming(false);
       }
@@ -105,15 +131,5 @@ export function useWorkbenchStream(params: {
     [params, isStreaming, applyMetadata],
   );
 
-  return {
-    briefs,
-    activeBriefId,
-    setActiveBriefId,
-    isStreaming,
-    pdfSelection,
-    setPdfSelection,
-    diffPair,
-    setDiffPair,
-    executeQuery,
-  };
+  return { briefs, activeBriefId, setActiveBriefId, isStreaming, pdfSelection, setPdfSelection, diffPair, setDiffPair, executeQuery };
 }

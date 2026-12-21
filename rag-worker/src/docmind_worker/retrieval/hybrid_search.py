@@ -59,10 +59,17 @@ class HybridSearchOutput:
     visible_active_chunks: int
 
 
+def _format_iso(value: Any) -> str:
+    return value.isoformat() if isinstance(value, date) else (str(value) if value else "")
+
+
+def _opt_int(value: Any) -> int | None:
+    return int(value) if value is not None else None
+
+
 def _row_to_chunk(row: dict[str, Any]) -> RetrievedChunk:
-    eff_to = row["effective_to"]
     bbox_val = row["bbox"]
-    bbox_json = bbox_val if isinstance(bbox_val, str) else json.dumps(bbox_val)
+    sup_id = row.get("supersedes_doc_id")
     return RetrievedChunk(
         chunk_id=str(row["chunk_id"]),
         document_id=str(row["document_id"]),
@@ -73,18 +80,17 @@ def _row_to_chunk(row: dict[str, Any]) -> RetrievedChunk:
         content=str(row["content"]),
         content_type=str(row["content_type"]),
         page_number=int(row["page_number"]),
-        bbox_json=bbox_json,
+        bbox_json=bbox_val if isinstance(bbox_val, str) else json.dumps(bbox_val),
         access_roles=[str(r) for r in row["access_roles"]],
-        effective_from=row["effective_from"].isoformat() if isinstance(row["effective_from"], date) else str(row["effective_from"]),
-        effective_to=eff_to.isoformat() if isinstance(eff_to, date) else (str(eff_to) if eff_to else ""),
-        supersedes_doc_id=str(row["supersedes_doc_id"]) if row.get("supersedes_doc_id") else "",
-        vector_rank=int(row["vector_rank"]) if row.get("vector_rank") is not None else None,
-        bm25_rank=int(row["bm25_rank"]) if row.get("bm25_rank") is not None else None,
+        effective_from=_format_iso(row["effective_from"]),
+        effective_to=_format_iso(row["effective_to"]),
+        supersedes_doc_id=str(sup_id) if sup_id else "",
+        vector_rank=_opt_int(row.get("vector_rank")),
+        bm25_rank=_opt_int(row.get("bm25_rank")),
         vector_sim=float(row.get("vector_sim") or 0.0),
         bm25_score=float(row.get("bm25_score") or 0.0),
         rrf_score=float(row.get("rrf_score") or 0.0),
     )
-
 
 def hybrid_search(
     *,

@@ -181,9 +181,26 @@ def _train_step(model: Any, tokenizer: Any, optimizer: Any, batch: list[Reranker
     return loss_val, int((margin.detach() > 0).sum().item()), int(margin.numel())
 
 
-def _maybe_log_step(epoch: int, step: int, loss_val: float, wins: int, total: int, max_steps: int) -> None:
-    if step == 1 or step % 2 == 0 or (max_steps > 0 and step >= max_steps):
-        print(f"  epoch={epoch+1} step={step:03d} loss={loss_val:.4f} running_pair_acc={wins/max(1, total):.3f}")
+@dataclass(frozen=True)
+class StepLogState:
+    epoch: int
+    step: int
+    loss_val: float
+    wins: int
+    total: int
+    max_steps: int
+
+
+def _should_log_step(state: StepLogState) -> bool:
+    if state.step == 1 or state.step % 2 == 0:
+        return True
+    return state.max_steps > 0 and state.step >= state.max_steps
+
+
+def _maybe_log_step(state: StepLogState) -> None:
+    if _should_log_step(state):
+        acc = state.wins / max(1, state.total)
+        print(f"  epoch={state.epoch+1} step={state.step:03d} loss={state.loss_val:.4f} running_pair_acc={acc:.3f}")
 
 
 def _run_training_loop(model: Any, tokenizer: Any, loader: DataLoader[RerankerTriplet], args: argparse.Namespace, device: torch.device) -> tuple[list[float], int, int]:
@@ -197,7 +214,7 @@ def _run_training_loop(model: Any, tokenizer: Any, loader: DataLoader[RerankerTr
             losses.append(loss_val)
             wins += b_wins
             total += b_total
-            _maybe_log_step(epoch, len(losses), loss_val, wins, total, args.max_steps)
+            _maybe_log_step(StepLogState(epoch, len(losses), loss_val, wins, total, args.max_steps))
             if args.max_steps > 0 and len(losses) >= args.max_steps:
                 return losses, wins, total
     return losses, wins, total

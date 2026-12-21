@@ -61,6 +61,105 @@ interface ChatPanelProps {
   onInspectDiff: (brief: BriefEntry, alert: SupersessionDTO) => void;
 }
 
+function ScenarioGrid({
+  disabled,
+  onSubmitQuery,
+}: {
+  disabled: boolean;
+  onSubmitQuery: (query: string) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-[6px] border border-subtle bg-surface p-3.5">
+        <div className="font-mono text-[11px] uppercase tracking-wider text-cite mb-1">
+          Compliance Intelligence Workbench
+        </div>
+        <p className="text-[13px] text-ink-secondary leading-relaxed">
+          Every query executes inside a PostgreSQL Row-Level Security transaction (
+          <code className="font-mono text-[11px] text-ink-primary">SET LOCAL app.user_role</code>
+          ) with temporal effective-date filtering, cross-encoder reranking, and deterministic
+          citation verification. Select a proof scenario below or enter a policy question.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
+        {PROOF_SCENARIOS.map((sc) => (
+          <button
+            key={sc.tag}
+            type="button"
+            disabled={disabled}
+            data-testid={`scenario-${sc.tag.toLowerCase().replace(/\s+/g, "-")}`}
+            onClick={() => onSubmitQuery(sc.query)}
+            className="text-left rounded-[6px] border border-subtle bg-surface p-2.5 hover:border-strong hover:bg-elevated/70 transition-colors flex flex-col justify-between gap-1.5 disabled:opacity-50"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className={`inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sc.tagClass}`}>
+                {sc.tag}
+              </span>
+              <span className="font-mono text-[10px] text-ink-muted">RUN →</span>
+            </div>
+            <div className="text-[12.5px] font-medium text-ink-primary leading-snug">{sc.query}</div>
+            <div className="text-[11px] text-ink-muted leading-tight">{sc.hint}</div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function QueryComposer({
+  input,
+  role,
+  asOfDate,
+  isStreaming,
+  disabled,
+  onChange,
+  onSubmit,
+}: {
+  input: string;
+  role: string;
+  asOfDate: string;
+  isStreaming: boolean;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  onSubmit: (e: React.FormEvent) => void;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="shrink-0 border-t border-subtle bg-surface px-3.5 py-2.5">
+      <div className="rounded-[6px] border border-strong bg-canvas focus-within:border-cite transition-colors">
+        <textarea
+          rows={2}
+          data-testid="query-input"
+          value={input}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              onSubmit(e);
+            }
+          }}
+          placeholder="Ask a compliance, contract, or security policy question..."
+          className="w-full resize-none bg-transparent px-3 pt-2 pb-1 text-[13px] text-ink-primary placeholder:text-ink-muted outline-none"
+        />
+        <div className="flex items-center justify-between px-3 pb-2 pt-0.5">
+          <span className="font-mono text-[10.5px] text-ink-muted">
+            Querying as <span className="text-ink-secondary">{role}</span> · As of{" "}
+            <span className="text-ink-secondary tabular-nums">{asOfDate}</span>
+          </span>
+          <button
+            type="submit"
+            data-testid="submit-query-btn"
+            disabled={!input.trim() || disabled}
+            className="inline-flex items-center gap-1.5 rounded-[4px] border border-cite/50 bg-cite/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-cite hover:bg-cite/25 transition-colors disabled:opacity-40"
+          >
+            <span>{isStreaming ? "Running..." : "Execute"}</span>
+            <CornerDownLeft className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
 export function ChatPanel({
   briefs,
   activeBriefId,
@@ -70,22 +169,15 @@ export function ChatPanel({
   onOpenXRay,
   onInspectDiff,
 }: ChatPanelProps) {
-  const {
-    role,
-    allowedTags,
-    asOfDate,
-    contextDirty,
-    lastSnapshot,
-    triggerRerunLastQuery,
-    token,
-  } = useDocMind();
+  const { role, allowedTags, asOfDate, contextDirty, lastSnapshot, triggerRerunLastQuery, token } = useDocMind();
   const [input, setInput] = useState("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const disabled = isStreaming || !token;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const q = input.trim();
-    if (!q || isStreaming || !token) return;
+    if (!q || disabled) return;
     setInput("");
     onSubmitQuery(q);
   };
@@ -112,7 +204,6 @@ export function ChatPanel({
           <span className="text-ink-primary tabular-nums">{asOfDate}</span>
         </div>
       </div>
-
       {contextDirty && lastSnapshot && (
         <div className="shrink-0 border-b border-cite/30 bg-cite/10 px-4 py-2 flex items-center justify-between gap-2">
           <div className="text-[12px] text-ink-primary truncate">
@@ -127,49 +218,13 @@ export function ChatPanel({
             className="inline-flex items-center gap-1.5 rounded-[4px] border border-cite/50 bg-cite/20 px-2.5 py-1 font-mono text-[11px] font-medium text-cite hover:bg-cite/30 transition-colors shrink-0 disabled:opacity-50"
           >
             <RotateCw className="w-3 h-3" />
-            <span>
-              Re-run last query as {role} · {asOfDate}
-            </span>
+            <span>Re-run last query as {role} · {asOfDate}</span>
           </button>
         </div>
       )}
-
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
         {briefs.length === 0 ? (
-          <div className="space-y-4">
-            <div className="rounded-[6px] border border-subtle bg-surface p-3.5">
-              <div className="font-mono text-[11px] uppercase tracking-wider text-cite mb-1">
-                Compliance Intelligence Workbench
-              </div>
-              <p className="text-[13px] text-ink-secondary leading-relaxed">
-                Every query executes inside a PostgreSQL Row-Level Security transaction (
-                <code className="font-mono text-[11px] text-ink-primary">SET LOCAL app.user_role</code>
-                ) with temporal effective-date filtering, cross-encoder reranking, and deterministic
-                citation verification. Select a proof scenario below or enter a policy question.
-              </p>
-            </div>
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
-              {PROOF_SCENARIOS.map((sc) => (
-                <button
-                  key={sc.tag}
-                  type="button"
-                  disabled={isStreaming || !token}
-                  data-testid={`scenario-${sc.tag.toLowerCase().replace(/\s+/g, "-")}`}
-                  onClick={() => onSubmitQuery(sc.query)}
-                  className="text-left rounded-[6px] border border-subtle bg-surface p-2.5 hover:border-strong hover:bg-elevated/70 transition-colors flex flex-col justify-between gap-1.5 disabled:opacity-50"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sc.tagClass}`}>
-                      {sc.tag}
-                    </span>
-                    <span className="font-mono text-[10px] text-ink-muted">RUN →</span>
-                  </div>
-                  <div className="text-[12.5px] font-medium text-ink-primary leading-snug">{sc.query}</div>
-                  <div className="text-[11px] text-ink-muted leading-tight">{sc.hint}</div>
-                </button>
-              ))}
-            </div>
-          </div>
+          <ScenarioGrid disabled={disabled} onSubmitQuery={onSubmitQuery} />
         ) : (
           briefs.map((brief) => (
             <ChatBriefCard
@@ -183,40 +238,15 @@ export function ChatPanel({
           ))
         )}
       </div>
-
-      <form onSubmit={handleSubmit} className="shrink-0 border-t border-subtle bg-surface px-3.5 py-2.5">
-        <div className="rounded-[6px] border border-strong bg-canvas focus-within:border-cite transition-colors">
-          <textarea
-            rows={2}
-            data-testid="query-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSubmit(e);
-              }
-            }}
-            placeholder="Ask a compliance, contract, or security policy question..."
-            className="w-full resize-none bg-transparent px-3 pt-2 pb-1 text-[13px] text-ink-primary placeholder:text-ink-muted outline-none"
-          />
-          <div className="flex items-center justify-between px-3 pb-2 pt-0.5">
-            <span className="font-mono text-[10.5px] text-ink-muted">
-              Querying as <span className="text-ink-secondary">{role}</span> · As of{" "}
-              <span className="text-ink-secondary tabular-nums">{asOfDate}</span>
-            </span>
-            <button
-              type="submit"
-              data-testid="submit-query-btn"
-              disabled={!input.trim() || isStreaming || !token}
-              className="inline-flex items-center gap-1.5 rounded-[4px] border border-cite/50 bg-cite/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-cite hover:bg-cite/25 transition-colors disabled:opacity-40"
-            >
-              <span>{isStreaming ? "Running..." : "Execute"}</span>
-              <CornerDownLeft className="w-3 h-3" />
-            </button>
-          </div>
-        </div>
-      </form>
+      <QueryComposer
+        input={input}
+        role={role}
+        asOfDate={asOfDate}
+        isStreaming={isStreaming}
+        disabled={disabled}
+        onChange={setInput}
+        onSubmit={handleSubmit}
+      />
     </section>
   );
 }
