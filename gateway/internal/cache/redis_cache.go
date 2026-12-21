@@ -14,6 +14,13 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// CacheScope strictly scopes every Redis cache entry to one tenant, role, and date partition.
+type CacheScope struct {
+	Tenant   string
+	Role     string
+	AsOfDate string
+}
+
 // CachedPayload stores the complete query response serialized into ACL-scoped Redis partitions.
 type CachedPayload struct {
 	Query             string             `json:"query"`
@@ -207,9 +214,8 @@ func NewRedisCache(redisURL string, exactTTL time.Duration, semanticThreshold fl
 	if semanticMaxItems <= 0 {
 		semanticMaxItems = 200
 	}
-	client := redis.NewClient(opts)
 	return &RedisCache{
-		client:            client,
+		client:            redis.NewClient(opts),
 		exactTTL:          exactTTL,
 		semanticThreshold: semanticThreshold,
 		semanticMaxItems:  semanticMaxItems,
@@ -226,9 +232,9 @@ func (c *RedisCache) Close() error {
 	return c.client.Close()
 }
 
-// GetExact looks up Tier 1 exact cache strictly within tenant+role+as_of_date namespace.
-func (c *RedisCache) GetExact(ctx context.Context, tenant, role, asOfDate, query string) (*CachedPayload, string, bool, error) {
-	key := ExactKey(tenant, role, asOfDate, query)
+// GetExact looks up Tier 1 exact cache strictly within the caller's CacheScope namespace.
+func (c *RedisCache) GetExact(ctx context.Context, scope CacheScope, query string) (*CachedPayload, string, bool, error) {
+	key := ExactKey(scope.Tenant, scope.Role, scope.AsOfDate, query)
 	raw, err := c.client.Get(ctx, key).Bytes()
 	if err == redis.Nil {
 		return nil, key, false, nil
@@ -243,9 +249,9 @@ func (c *RedisCache) GetExact(ctx context.Context, tenant, role, asOfDate, query
 	return &payload, key, true, nil
 }
 
-// SetExact writes a Tier 1 exact cache entry scoped to tenant+role+as_of_date with TTL.
-func (c *RedisCache) SetExact(ctx context.Context, tenant, role, asOfDate, query string, payload CachedPayload) (string, error) {
-	key := ExactKey(tenant, role, asOfDate, query)
+// SetExact writes a Tier 1 exact cache entry scoped to CacheScope with TTL.
+func (c *RedisCache) SetExact(ctx context.Context, scope CacheScope, query string, payload CachedPayload) (string, error) {
+	key := ExactKey(scope.Tenant, scope.Role, scope.AsOfDate, query)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return key, fmt.Errorf("marshal exact cache entry: %w", err)
@@ -256,13 +262,13 @@ func (c *RedisCache) SetExact(ctx context.Context, tenant, role, asOfDate, query
 	return key, nil
 }
 
-// FindSemanticHit scans ONLY the caller's tenant+role+as_of_date Redis partition for cosine >= threshold.
+// FindSemanticHit scans ONLY the caller's CacheScope Redis partition for cosine >= threshold.
 func (c *RedisCache) FindSemanticHit(
 	ctx context.Context,
-	tenant, role, asOfDate string,
+	scope CacheScope,
 	queryVec []float32,
 ) (*CachedPayload, string, float64, bool, error) {
-	partKey := SemanticPartitionKey(tenant, role, asOfDate)
+	partKey := SemanticPartitionKey(scope.Tenant, scope.Role, scope.AsOfDate)
 	if len(queryVec) == 0 {
 		return nil, partKey, 0, false, nil
 	}
@@ -270,7 +276,14 @@ func (c *RedisCache) FindSemanticHit(
 	if err != nil {
 		return nil, partKey, 0, false, err
 	}
+	bestPayload, bestSim := matchBestSemanticEntry(items, queryVec)
+	if bestPayload != nil && bestSim >= c.semanticThreshold {
+		return bestPayload, partKey, bestSim, true, nil
+	}
+	return nil, partKey, bestSim, false, nil
+}
 
+func matchBestSemanticEntry(items []string, queryVec []float32) (*CachedPayload, float64) {
 	var bestSim float64
 	var bestPayload *CachedPayload
 	for _, raw := range items {
@@ -285,24 +298,21 @@ func (c *RedisCache) FindSemanticHit(
 			bestPayload = &p
 		}
 	}
-
-	if bestPayload != nil && bestSim >= c.semanticThreshold {
-		return bestPayload, partKey, bestSim, true, nil
-	}
-	return nil, partKey, bestSim, false, nil
+	return bestPayload, bestSim
 }
 
-// StoreSemantic inserts an entry at the head of the partition LRU list and caps length at semanticMaxItems.
+// StoreSemantic inserts an entry at the head of the partition LRU list and caps length.
 func (c *RedisCache) StoreSemantic(
 	ctx context.Context,
-	tenant, role, asOfDate, query string,
+	scope CacheScope,
+	query string,
 	queryVec []float32,
 	payload CachedPayload,
 ) error {
 	if len(queryVec) == 0 {
 		return nil
 	}
-	partKey := SemanticPartitionKey(tenant, role, asOfDate)
+	partKey := SemanticPartitionKey(scope.Tenant, scope.Role, scope.AsOfDate)
 	entry := SemanticEntry{
 		QueryHash: QueryHash(query),
 		Embedding: queryVec,
@@ -313,7 +323,6 @@ func (c *RedisCache) StoreSemantic(
 	if err != nil {
 		return fmt.Errorf("marshal semantic entry: %w", err)
 	}
-
 	pipe := c.client.TxPipeline()
 	pipe.LPush(ctx, partKey, encoded)
 	pipe.LTrim(ctx, partKey, 0, c.semanticMaxItems-1)
@@ -334,10 +343,31 @@ func (c *RedisCache) RecordStat(ctx context.Context, role, tier string) {
 	_ = c.client.Incr(ctx, StatsKey(role, metric)).Err()
 }
 
-// GetAuditSnapshot returns per-role cache stats and metadata-only key listings (no payload content).
+// GetAuditSnapshot returns per-role cache stats and metadata-only key listings.
 func (c *RedisCache) GetAuditSnapshot(ctx context.Context) (*AuditSnapshot, error) {
-	stats := make(map[string]RoleCacheStats, 3)
-	for _, role := range []string{"engineering", "legal", "executive"} {
+	stats := c.collectRoleStats(ctx)
+	exactKeys, err := c.scanPatternMetadata(ctx, "docmind:exact:*")
+	if err != nil {
+		return nil, err
+	}
+	semKeys, err := c.scanPatternMetadata(ctx, "docmind:sem:*")
+	if err != nil {
+		return nil, err
+	}
+	keys := append(exactKeys, semKeys...)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Role != keys[j].Role {
+			return keys[i].Role < keys[j].Role
+		}
+		return keys[i].Key < keys[j].Key
+	})
+	return &AuditSnapshot{StatsByRole: stats, ActiveKeys: keys}, nil
+}
+
+func (c *RedisCache) collectRoleStats(ctx context.Context) map[string]RoleCacheStats {
+	roles := []string{"engineering", "legal", "executive"}
+	stats := make(map[string]RoleCacheStats, len(roles))
+	for _, role := range roles {
 		exactHits, _ := c.client.Get(ctx, StatsKey(role, "exact_hit")).Int64()
 		semHits, _ := c.client.Get(ctx, StatsKey(role, "semantic_hit")).Int64()
 		misses, _ := c.client.Get(ctx, StatsKey(role, "miss")).Int64()
@@ -348,60 +378,43 @@ func (c *RedisCache) GetAuditSnapshot(ctx context.Context) (*AuditSnapshot, erro
 			Misses:      misses,
 		}
 	}
+	return stats
+}
 
+func (c *RedisCache) scanPatternMetadata(ctx context.Context, pattern string) ([]KeyMetadata, error) {
 	keys := make([]KeyMetadata, 0)
-	for _, pattern := range []string{"docmind:exact:*", "docmind:sem:*"} {
-		var cursor uint64
-		for {
-			batch, nextCursor, err := c.client.Scan(ctx, cursor, pattern, 100).Result()
-			if err != nil {
-				return nil, fmt.Errorf("redis scan %s: %w", pattern, err)
-			}
-			for _, key := range batch {
-				parts := strings.Split(key, ":")
-				tier := "EXACT"
-				tenant, role, asOf := "", "", ""
-				var count int64 = 1
-				if len(parts) >= 5 {
-					if parts[1] == "sem" {
-						tier = "SEMANTIC"
-						count, _ = c.client.LLen(ctx, key).Result()
-					}
-					tenant = parts[2]
-					role = parts[3]
-					asOf = parts[4]
-				}
-				ttlDur, _ := c.client.TTL(ctx, key).Result()
-				ttlSec := int64(ttlDur / time.Second)
-				if ttlSec < 0 {
-					ttlSec = -1
-				}
-				keys = append(keys, KeyMetadata{
-					Key:        key,
-					Tier:       tier,
-					Tenant:     tenant,
-					Role:       role,
-					AsOfDate:   asOf,
-					TTLSeconds: ttlSec,
-					EntryCount: count,
-				})
-			}
-			cursor = nextCursor
-			if cursor == 0 {
-				break
-			}
+	var cursor uint64
+	for {
+		batch, nextCursor, err := c.client.Scan(ctx, cursor, pattern, 100).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redis scan %s: %w", pattern, err)
+		}
+		for _, key := range batch {
+			keys = append(keys, c.buildKeyMetadata(ctx, key))
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
 		}
 	}
+	return keys, nil
+}
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].Role != keys[j].Role {
-			return keys[i].Role < keys[j].Role
+func (c *RedisCache) buildKeyMetadata(ctx context.Context, key string) KeyMetadata {
+	meta := KeyMetadata{Key: key, Tier: "EXACT", EntryCount: 1, TTLSeconds: -1}
+	parts := strings.Split(key, ":")
+	if len(parts) >= 5 {
+		meta.Tenant = parts[2]
+		meta.Role = parts[3]
+		meta.AsOfDate = parts[4]
+		if parts[1] == "sem" {
+			meta.Tier = "SEMANTIC"
+			meta.EntryCount, _ = c.client.LLen(ctx, key).Result()
 		}
-		return keys[i].Key < keys[j].Key
-	})
-
-	return &AuditSnapshot{
-		StatsByRole: stats,
-		ActiveKeys:  keys,
-	}, nil
+	}
+	ttlDur, _ := c.client.TTL(ctx, key).Result()
+	if ttlSec := int64(ttlDur / time.Second); ttlSec >= 0 {
+		meta.TTLSeconds = ttlSec
+	}
+	return meta
 }

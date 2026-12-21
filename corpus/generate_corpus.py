@@ -390,208 +390,111 @@ def make_data_table(
     return KeepTogether([Paragraph(html_escape(spec.caption, quote=False), styles["table_caption"]), tbl, Spacer(1, 7)])
 
 
+def _classification_color(classification: str) -> Any:
+    if "RESTRICTED" in classification:
+        return ACCENT_RED
+    return ACCENT_AMBER if "AMENDMENT" in classification else ACCENT_BLUE
+
+
+def _build_metadata_table(doc_spec: DocSpec, styles: dict[str, ParagraphStyle], avail_width: float) -> Table:
+    eff_end = doc_spec.effective_to or "Active Indefinitely"
+    supersedes_label = doc_spec.supersedes or "None (Initial Baseline)"
+    roles_label = ", ".join(doc_spec.access_roles)
+    meta_rows = [
+        [Paragraph("DOCUMENT ID", styles["meta_label"]), Paragraph("VERSION", styles["meta_label"]), Paragraph("EFFECTIVE FROM", styles["meta_label"]), Paragraph("EFFECTIVE TO", styles["meta_label"])],
+        [Paragraph(doc_spec.doc_code, styles["meta_value"]), Paragraph(doc_spec.version, styles["meta_value"]), Paragraph(doc_spec.effective_from, styles["meta_value"]), Paragraph(eff_end, styles["meta_value"])],
+        [Paragraph("SUPERSEDES", styles["meta_label"]), Paragraph("CLASSIFICATION", styles["meta_label"]), Paragraph("AUTHORIZED ROLES", styles["meta_label"]), Paragraph("REVIEW CYCLE", styles["meta_label"])],
+        [Paragraph(supersedes_label, styles["meta_value"]), Paragraph(doc_spec.classification, styles["meta_value"]), Paragraph(roles_label, styles["meta_value"]), Paragraph(doc_spec.review_cycle, styles["meta_value"])],
+    ]
+    tbl = Table(meta_rows, colWidths=[avail_width * 0.25] * 4)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), BG_SUBTLE),
+        ("GRID", (0, 0), (-1, -1), 0.4, RULE_LIGHT),
+        ("BOX", (0, 0), (-1, -1), 0.8, RULE_STRONG),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7), ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, 0), 4), ("BOTTOMPADDING", (0, 0), (-1, 0), 1),
+        ("TOPPADDING", (0, 1), (-1, 1), 1), ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("TOPPADDING", (0, 2), (-1, 2), 4), ("BOTTOMPADDING", (0, 2), (-1, 2), 1),
+        ("TOPPADDING", (0, 3), (-1, 3), 1), ("BOTTOMPADDING", (0, 3), (-1, 3), 5),
+    ]))
+    return tbl
+
+
+def _build_section_flowables(sec: SectionSpec, styles: dict[str, ParagraphStyle], avail_width: float) -> list[Any]:
+    items: list[Any] = [PageBreak()] if sec.page_break_before else []
+    items.append(Paragraph(html_escape(f"§{sec.number}  {sec.title}", quote=False), styles["h2"]))
+    items.append(HRFlowable(width="100%", thickness=0.5, color=RULE_LIGHT, spaceBefore=0, spaceAfter=5))
+    if sec.callout:
+        ckind, ctitle, cbody = sec.callout
+        items.extend([make_callout(ckind, ctitle, cbody, styles, avail_width), Spacer(1, 5)])
+    items.extend(Paragraph(html_escape(p, quote=False), styles["body"]) for p in sec.paragraphs)
+    items.extend(Paragraph(html_escape(f"• {b}", quote=False), styles["bullet"]) for b in sec.bullets)
+    if sec.table:
+        items.append(make_data_table(sec.table, styles, avail_width))
+    return items
+
+
+def _build_approval_block(doc_spec: DocSpec, styles: dict[str, ParagraphStyle], avail_width: float) -> Table:
+    sig_rows = [[
+        Paragraph(f"<b>Policy Owner:</b><br/>{html_escape(doc_spec.owner, quote=False)}", styles["sig_cell"]),
+        Paragraph(f"<b>Final Approver:</b><br/>{html_escape(doc_spec.approver, quote=False)}", styles["sig_cell"]),
+        Paragraph(f"<b>Control Reference:</b><br/>{html_escape(doc_spec.doc_code, quote=False)}-{html_escape(doc_spec.version.upper(), quote=False)}<br/>Tenant: {html_escape(TENANT_ID, quote=False)}", styles["sig_cell"]),
+    ]]
+    tbl = Table(sig_rows, colWidths=[avail_width * 0.36, avail_width * 0.38, avail_width * 0.26])
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), BG_SUBTLE),
+        ("BOX", (0, 0), (-1, -1), 0.6, RULE_LIGHT),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, RULE_LIGHT),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    return tbl
+
+
 def render_document(doc_spec: DocSpec, output_dir: Path, styles: dict[str, ParagraphStyle]) -> dict[str, Any]:
     out_path = output_dir / doc_spec.filename
     margin = 0.65 * inch
     avail_width = LETTER[0] - 2 * margin
-
     pdf = SimpleDocTemplate(
-        str(out_path),
-        pagesize=LETTER,
-        leftMargin=margin,
-        rightMargin=margin,
-        topMargin=0.72 * inch,
-        bottomMargin=0.68 * inch,
-        title=doc_spec.title,
-        author=COMPANY_NAME,
-        subject=f"{doc_spec.doc_code} ({doc_spec.version}) - {doc_spec.category}",
-        invariant=1,
+        str(out_path), pagesize=LETTER, leftMargin=margin, rightMargin=margin,
+        topMargin=0.72 * inch, bottomMargin=0.68 * inch, title=doc_spec.title,
+        author=COMPANY_NAME, subject=f"{doc_spec.doc_code} ({doc_spec.version}) - {doc_spec.category}", invariant=1,
     )
-
-    story: list[Any] = []
-
-    eyebrow_color = ACCENT_RED if "RESTRICTED" in doc_spec.classification else (
-        ACCENT_AMBER if "AMENDMENT" in doc_spec.classification else ACCENT_BLUE
-    )
-    eyebrow_style = ParagraphStyle("EyebrowDyn", parent=styles["eyebrow"], textColor=eyebrow_color)
-    story.append(
-        Paragraph(
-            html_escape(
-                f"{COMPANY_NAME.upper()}  •  {doc_spec.category.upper()} GOVERNANCE  •  {doc_spec.doc_code} ({doc_spec.version.upper()})",
-                quote=False,
-            ),
-            eyebrow_style,
-        )
-    )
-    story.append(Paragraph(html_escape(doc_spec.title, quote=False), styles["title"]))
-    story.append(Paragraph(html_escape(doc_spec.subtitle, quote=False), styles["subtitle"]))
-    story.append(HRFlowable(width="100%", thickness=1.4, color=RULE_STRONG, spaceBefore=0, spaceAfter=8))
-
-    eff_end = doc_spec.effective_to or "Active Indefinitely"
-    supersedes_label = doc_spec.supersedes or "None (Initial Baseline)"
+    eyebrow_style = ParagraphStyle("EyebrowDyn", parent=styles["eyebrow"], textColor=_classification_color(doc_spec.classification))
+    eyebrow = html_escape(f"{COMPANY_NAME.upper()}  •  {doc_spec.category.upper()} GOVERNANCE  •  {doc_spec.doc_code} ({doc_spec.version.upper()})", quote=False)
     roles_label = ", ".join(doc_spec.access_roles)
 
-    meta_rows = [
-        [
-            Paragraph("DOCUMENT ID", styles["meta_label"]),
-            Paragraph("VERSION", styles["meta_label"]),
-            Paragraph("EFFECTIVE FROM", styles["meta_label"]),
-            Paragraph("EFFECTIVE TO", styles["meta_label"]),
-        ],
-        [
-            Paragraph(doc_spec.doc_code, styles["meta_value"]),
-            Paragraph(doc_spec.version, styles["meta_value"]),
-            Paragraph(doc_spec.effective_from, styles["meta_value"]),
-            Paragraph(eff_end, styles["meta_value"]),
-        ],
-        [
-            Paragraph("SUPERSEDES", styles["meta_label"]),
-            Paragraph("CLASSIFICATION", styles["meta_label"]),
-            Paragraph("AUTHORIZED ROLES", styles["meta_label"]),
-            Paragraph("REVIEW CYCLE", styles["meta_label"]),
-        ],
-        [
-            Paragraph(supersedes_label, styles["meta_value"]),
-            Paragraph(doc_spec.classification, styles["meta_value"]),
-            Paragraph(roles_label, styles["meta_value"]),
-            Paragraph(doc_spec.review_cycle, styles["meta_value"]),
-        ],
+    story: list[Any] = [
+        Paragraph(eyebrow, eyebrow_style),
+        Paragraph(html_escape(doc_spec.title, quote=False), styles["title"]),
+        Paragraph(html_escape(doc_spec.subtitle, quote=False), styles["subtitle"]),
+        HRFlowable(width="100%", thickness=1.4, color=RULE_STRONG, spaceBefore=0, spaceAfter=8),
+        _build_metadata_table(doc_spec, styles, avail_width),
+        Spacer(1, 8),
+        make_callout("info", "EXECUTIVE SUMMARY & POLICY INTENT", doc_spec.summary, styles, avail_width),
+        Spacer(1, 6),
     ]
-    meta_tbl = Table(meta_rows, colWidths=[avail_width * 0.25] * 4)
-    meta_tbl.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), BG_SUBTLE),
-                ("GRID", (0, 0), (-1, -1), 0.4, RULE_LIGHT),
-                ("BOX", (0, 0), (-1, -1), 0.8, RULE_STRONG),
-                ("LEFTPADDING", (0, 0), (-1, -1), 7),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                ("TOPPADDING", (0, 0), (-1, 0), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, 0), 1),
-                ("TOPPADDING", (0, 1), (-1, 1), 1),
-                ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
-                ("TOPPADDING", (0, 2), (-1, 2), 4),
-                ("BOTTOMPADDING", (0, 2), (-1, 2), 1),
-                ("TOPPADDING", (0, 3), (-1, 3), 1),
-                ("BOTTOMPADDING", (0, 3), (-1, 3), 5),
-            ]
-        )
-    )
-    story.append(meta_tbl)
-    story.append(Spacer(1, 8))
-
-    # Executive summary strip
-    story.append(make_callout("info", "EXECUTIVE SUMMARY & POLICY INTENT", doc_spec.summary, styles, avail_width))
-    story.append(Spacer(1, 6))
-
     if "RESTRICTED" in doc_spec.classification:
-        story.append(
-            make_callout(
-                "restricted",
-                "STRICT ACCESS CONTROL NOTICE",
-                f"Distribution restricted exclusively to authorized principals holding role tags [{roles_label}]. "
-                "Unauthorized access, copying, caching, or summarization across role boundaries is prohibited under "
-                "Meridian Security Control SEC-CTL-01 and audited automatically.",
-                styles,
-                avail_width,
-            )
-        )
-        story.append(Spacer(1, 4))
-
+        notice = f"Distribution restricted exclusively to authorized principals holding role tags [{roles_label}]. Unauthorized access, copying, caching, or summarization across role boundaries is prohibited under Meridian Security Control SEC-CTL-01 and audited automatically."
+        story.extend([make_callout("restricted", "STRICT ACCESS CONTROL NOTICE", notice, styles, avail_width), Spacer(1, 4)])
     if doc_spec.supersedes:
-        story.append(
-            make_callout(
-                "amendment",
-                f"TEMPORAL AMENDMENT NOTICE — SUPERSEDES {doc_spec.supersedes}",
-                f"Effective {doc_spec.effective_from}, this revision ({doc_spec.doc_code} {doc_spec.version}) "
-                f"supersedes and replaces {doc_spec.supersedes} in its entirety for all compliance determinations "
-                "on or after the effective date. Historical audits prior to this date remain governed by the prior version.",
-                styles,
-                avail_width,
-            )
-        )
-        story.append(Spacer(1, 4))
-
-    # Sections
+        amend = f"Effective {doc_spec.effective_from}, this revision ({doc_spec.doc_code} {doc_spec.version}) supersedes and replaces {doc_spec.supersedes} in its entirety for all compliance determinations on or after the effective date. Historical audits prior to this date remain governed by the prior version."
+        story.extend([make_callout("amendment", f"TEMPORAL AMENDMENT NOTICE — SUPERSEDES {doc_spec.supersedes}", amend, styles, avail_width), Spacer(1, 4)])
     for sec in doc_spec.sections:
-        if sec.page_break_before:
-            story.append(PageBreak())
+        story.extend(_build_section_flowables(sec, styles, avail_width))
+    story.extend([Spacer(1, 10), HRFlowable(width="100%", thickness=0.8, color=RULE_STRONG, spaceBefore=4, spaceAfter=6), _build_approval_block(doc_spec, styles, avail_width)])
 
-        story.append(Paragraph(html_escape(f"§{sec.number}  {sec.title}", quote=False), styles["h2"]))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=RULE_LIGHT, spaceBefore=0, spaceAfter=5))
-
-        if sec.callout:
-            ckind, ctitle, cbody = sec.callout
-            story.append(make_callout(ckind, ctitle, cbody, styles, avail_width))
-            story.append(Spacer(1, 5))
-
-        for para in sec.paragraphs:
-            story.append(Paragraph(html_escape(para, quote=False), styles["body"]))
-
-        for bullet in sec.bullets:
-            story.append(Paragraph(html_escape(f"• {bullet}", quote=False), styles["bullet"]))
-
-        if sec.table:
-            story.append(make_data_table(sec.table, styles, avail_width))
-
-    # Document approval block
-    story.append(Spacer(1, 10))
-    story.append(HRFlowable(width="100%", thickness=0.8, color=RULE_STRONG, spaceBefore=4, spaceAfter=6))
-    sig_rows = [
-        [
-            Paragraph(f"<b>Policy Owner:</b><br/>{html_escape(doc_spec.owner, quote=False)}", styles["sig_cell"]),
-            Paragraph(f"<b>Final Approver:</b><br/>{html_escape(doc_spec.approver, quote=False)}", styles["sig_cell"]),
-            Paragraph(
-                f"<b>Control Reference:</b><br/>{html_escape(doc_spec.doc_code, quote=False)}-{html_escape(doc_spec.version.upper(), quote=False)}<br/>"
-                f"Tenant: {html_escape(TENANT_ID, quote=False)}",
-                styles["sig_cell"],
-            ),
-        ]
-    ]
-    sig_tbl = Table(sig_rows, colWidths=[avail_width * 0.36, avail_width * 0.38, avail_width * 0.26])
-    sig_tbl.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), BG_SUBTLE),
-                ("BOX", (0, 0), (-1, -1), 0.6, RULE_LIGHT),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, RULE_LIGHT),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ]
-        )
-    )
-    story.append(sig_tbl)
-
-    pdf.build(
-        story,
-        canvasmaker=lambda *args, **kwargs: MeridianCanvas(*args, doc_meta=doc_spec, **kwargs),
-    )
-
-    # Verify generated PDF structure and count pages with pypdf
-    reader = PdfReader(str(out_path))
-    page_count = len(reader.pages)
+    pdf.build(story, canvasmaker=lambda *args, **kwargs: MeridianCanvas(*args, doc_meta=doc_spec, **kwargs))
+    page_count = len(PdfReader(str(out_path)).pages)
     if page_count < 2:
         raise RuntimeError(f"Generated PDF {doc_spec.filename} has only {page_count} page(s); minimum is 2.")
-    sha256_hex = hashlib.sha256(out_path.read_bytes()).hexdigest()
-
     return {
-        "filename": doc_spec.filename,
-        "doc_code": doc_spec.doc_code,
-        "version": doc_spec.version,
-        "title": doc_spec.title,
-        "category": doc_spec.category,
-        "classification": doc_spec.classification,
-        "access_roles": doc_spec.access_roles,
-        "effective_from": doc_spec.effective_from,
-        "effective_to": doc_spec.effective_to,
-        "supersedes": doc_spec.supersedes,
-        "page_count": page_count,
-        "sha256": sha256_hex,
-        "size_bytes": out_path.stat().st_size,
-        "tenant_id": TENANT_ID,
+        "filename": doc_spec.filename, "doc_code": doc_spec.doc_code, "version": doc_spec.version,
+        "title": doc_spec.title, "category": doc_spec.category, "classification": doc_spec.classification,
+        "access_roles": doc_spec.access_roles, "effective_from": doc_spec.effective_from,
+        "effective_to": doc_spec.effective_to, "supersedes": doc_spec.supersedes, "page_count": page_count,
+        "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(), "size_bytes": out_path.stat().st_size, "tenant_id": TENANT_ID,
     }
 
 

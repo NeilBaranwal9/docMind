@@ -1,23 +1,37 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Database, Eye, GitCompareArrows, Plus, Search, X } from "lucide-react";
+import { Database, Plus, Search } from "lucide-react";
+import { CorpusDocRow, CorpusInspectModals } from "@/components/CorpusSections";
 import { useDocMind } from "@/components/DocMindProvider";
-import { PdfBoundingViewer } from "@/components/PdfBoundingViewer";
-import { PolicyDiffViewer } from "@/components/PolicyDiffViewer";
 import { UploadModal } from "@/components/UploadModal";
 import { fetchDocuments } from "@/lib/api";
 import type { DocumentRecord } from "@/lib/types";
 
+function resolveDocStatus(doc: DocumentRecord, supersededIds: Set<string>, asOfDate: string): string {
+  if (supersededIds.has(doc.id) || (doc.effective_to && doc.effective_to < asOfDate)) return "SUPERSEDED";
+  if (doc.effective_from > asOfDate) return "UPCOMING";
+  return "ACTIVE";
+}
+
+function matchesFilter(doc: DocumentRecord, category: string, query: string): boolean {
+  if (category !== "ALL" && doc.category !== category) return false;
+  if (!query) return true;
+  return (
+    doc.doc_code.toLowerCase().includes(query) ||
+    doc.title.toLowerCase().includes(query) ||
+    doc.category.toLowerCase().includes(query)
+  );
+}
+
 export default function CorpusVaultPage() {
   const { token, role, asOfDate } = useDocMind();
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState<string>("");
-  const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
-
-  const [uploadOpen, setUploadOpen] = useState<boolean>(false);
+  const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("ALL");
+  const [uploadOpen, setUploadOpen] = useState(false);
   const [inspectDoc, setInspectDoc] = useState<DocumentRecord | null>(null);
   const [diffDocs, setDiffDocs] = useState<{ oldId: string; newId: string } | null>(null);
 
@@ -26,8 +40,7 @@ export default function CorpusVaultPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchDocuments(token);
-      setDocs(res.documents);
+      setDocs((await fetchDocuments(token)).documents);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load documents");
     } finally {
@@ -39,38 +52,15 @@ export default function CorpusVaultPage() {
     void loadDocs();
   }, [loadDocs, role]);
 
-  const categories = useMemo(() => {
-    const unique = Array.from(new Set(docs.map((d) => d.category)));
-    return ["ALL", ...unique];
-  }, [docs]);
-
+  const categories = useMemo(() => ["ALL", ...Array.from(new Set(docs.map((d) => d.category)))], [docs]);
   const supersededIds = useMemo(
     () => new Set(docs.map((d) => d.supersedes_doc_id).filter(Boolean) as string[]),
     [docs],
   );
-
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return docs.filter((d) => {
-      if (categoryFilter !== "ALL" && d.category !== categoryFilter) return false;
-      if (!q) return true;
-      return (
-        d.doc_code.toLowerCase().includes(q) ||
-        d.title.toLowerCase().includes(q) ||
-        d.category.toLowerCase().includes(q)
-      );
-    });
+    return docs.filter((d) => matchesFilter(d, categoryFilter, q));
   }, [docs, search, categoryFilter]);
-
-  const getStatus = (d: DocumentRecord) => {
-    if (supersededIds.has(d.id) || (d.effective_to && d.effective_to < asOfDate)) {
-      return "SUPERSEDED";
-    }
-    if (d.effective_from > asOfDate) {
-      return "UPCOMING";
-    }
-    return "ACTIVE";
-  };
 
   return (
     <div className="max-w-[1400px] mx-auto px-4 py-5 space-y-4">
@@ -83,13 +73,10 @@ export default function CorpusVaultPage() {
           <p className="text-[12.5px] text-ink-secondary mt-0.5">
             PostgreSQL RLS-filtered view for principal{" "}
             <span className="font-mono font-semibold text-ink-primary uppercase">{role}</span> ·{" "}
-            <span data-testid="corpus-doc-count" className="font-mono text-cite tabular-nums">
-              {docs.length}
-            </span>{" "}
+            <span data-testid="corpus-doc-count" className="font-mono text-cite tabular-nums">{docs.length}</span>{" "}
             authorized documents visible (out of 14 corpus policies).
           </p>
         </div>
-
         <button
           type="button"
           data-testid="open-upload-modal-btn"
@@ -101,7 +88,6 @@ export default function CorpusVaultPage() {
         </button>
       </div>
 
-      {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="relative flex-1 min-w-[220px] max-w-md">
           <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -112,7 +98,6 @@ export default function CorpusVaultPage() {
             className="w-full rounded-[4px] border border-subtle bg-surface pl-8 pr-3 py-1.5 text-[12px] text-ink-primary outline-none focus:border-cite"
           />
         </div>
-
         <div className="flex flex-wrap items-center gap-1">
           {categories.map((cat) => (
             <button
@@ -137,7 +122,6 @@ export default function CorpusVaultPage() {
         </div>
       )}
 
-      {/* Registry Table */}
       <div className="rounded-[6px] border border-subtle bg-surface overflow-x-auto">
         <table className="w-full text-left border-collapse text-[12px]">
           <thead>
@@ -160,166 +144,28 @@ export default function CorpusVaultPage() {
                 </td>
               </tr>
             ) : (
-              filteredDocs.map((doc) => {
-                const status = getStatus(doc);
-                return (
-                  <tr
-                    key={doc.id}
-                    data-testid="corpus-doc-row"
-                    className="border-b border-subtle/60 hover:bg-elevated/50 transition-colors"
-                  >
-                    <td className="py-2.5 px-3 font-mono font-semibold text-ink-primary whitespace-nowrap">
-                      {doc.doc_code}{" "}
-                      <span className="text-cite font-normal">{doc.version}</span>
-                    </td>
-                    <td className="py-2.5 px-3 max-w-[320px]">
-                      <div className="text-ink-primary font-medium truncate">{doc.title}</div>
-                      {doc.supersedes_doc_code && (
-                        <div className="font-mono text-[10.5px] text-superseded mt-0.5">
-                          supersedes {doc.supersedes_doc_code} {doc.supersedes_version}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-ink-secondary">
-                      {doc.category}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="flex flex-wrap gap-1">
-                        {doc.access_roles.map((r) => (
-                          <span
-                            key={r}
-                            className={`rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] ${
-                              r === "executive"
-                                ? "border-restricted/40 bg-restricted/10 text-restricted"
-                                : r === "legal"
-                                  ? "border-superseded/40 bg-superseded/10 text-superseded"
-                                  : r === "engineering"
-                                    ? "border-cite/40 bg-cite/10 text-cite"
-                                    : "border-subtle bg-canvas text-ink-secondary"
-                            }`}
-                          >
-                            {r}
-                          </span>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-ink-secondary whitespace-nowrap tabular-nums">
-                      {doc.effective_from} → {doc.effective_to || "Present"}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-[10px] whitespace-nowrap">
-                      <span
-                        className={`rounded-[4px] border px-1.5 py-0.5 font-semibold ${
-                          status === "ACTIVE"
-                            ? "border-active/40 bg-active/15 text-active"
-                            : status === "SUPERSEDED"
-                              ? "border-superseded/40 bg-superseded/15 text-superseded"
-                              : "border-subtle bg-canvas text-ink-muted"
-                        }`}
-                      >
-                        {status}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-ink-primary tabular-nums">
-                      {doc.chunk_count}
-                    </td>
-                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setInspectDoc(doc)}
-                          className="inline-flex items-center gap-1 rounded-[4px] border border-subtle bg-elevated px-2 py-1 font-mono text-[10.5px] text-ink-primary hover:border-cite/60"
-                        >
-                          <Eye className="w-3 h-3 text-cite" />
-                          <span>PDF</span>
-                        </button>
-                        {doc.supersedes_doc_id && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDiffDocs({ oldId: doc.supersedes_doc_id!, newId: doc.id })
-                            }
-                            className="inline-flex items-center gap-1 rounded-[4px] border border-superseded/40 bg-superseded/10 px-2 py-1 font-mono text-[10.5px] text-superseded hover:bg-superseded/20"
-                          >
-                            <GitCompareArrows className="w-3 h-3" />
-                            <span>Diff</span>
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
+              filteredDocs.map((doc) => (
+                <CorpusDocRow
+                  key={doc.id}
+                  doc={doc}
+                  status={resolveDocStatus(doc, supersededIds, asOfDate)}
+                  onInspectPdf={setInspectDoc}
+                  onInspectDiff={(oldId, newId) => setDiffDocs({ oldId, newId })}
+                />
+              ))
             )}
           </tbody>
         </table>
       </div>
 
-      {/* Inline PDF Modal */}
-      {inspectDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-          <div className="w-full max-w-4xl h-[85vh] rounded-[6px] border border-strong bg-surface flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-subtle bg-elevated px-4 py-2.5">
-              <span className="font-mono text-[12px] font-semibold text-ink-primary">
-                {inspectDoc.doc_code} {inspectDoc.version} — {inspectDoc.title}
-              </span>
-              <button
-                type="button"
-                onClick={() => setInspectDoc(null)}
-                className="text-ink-muted hover:text-ink-primary"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 min-h-0">
-              <PdfBoundingViewer
-                selection={{
-                  documentId: inspectDoc.id,
-                  docCode: inspectDoc.doc_code,
-                  version: inspectDoc.version,
-                  title: inspectDoc.title,
-                  effectiveFrom: inspectDoc.effective_from,
-                  effectiveTo: inspectDoc.effective_to || "",
-                  accessRoles: inspectDoc.access_roles,
-                  pageNumber: 1,
-                  bbox: null,
-                }}
-                citations={[]}
-                visibleDocs={docs}
-                onSelectCitation={() => {}}
-                onSelectDocument={(d) => setInspectDoc(d)}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Inline Diff Modal */}
-      {diffDocs && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-          <div className="w-full max-w-4xl h-[82vh] rounded-[6px] border border-strong bg-surface flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-subtle bg-elevated px-4 py-2.5">
-              <span className="font-mono text-[12px] font-semibold text-ink-primary">
-                Amendment Diff Inspector
-              </span>
-              <button
-                type="button"
-                onClick={() => setDiffDocs(null)}
-                className="text-ink-muted hover:text-ink-primary"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 min-h-0">
-              <PolicyDiffViewer
-                visibleDocs={docs}
-                initialOldDocId={diffDocs.oldId}
-                initialNewDocId={diffDocs.newId}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
+      <CorpusInspectModals
+        docs={docs}
+        inspectDoc={inspectDoc}
+        diffDocs={diffDocs}
+        onClosePdf={() => setInspectDoc(null)}
+        onSelectPdfDoc={setInspectDoc}
+        onCloseDiff={() => setDiffDocs(null)}
+      />
       <UploadModal
         open={uploadOpen}
         existingDocs={docs}

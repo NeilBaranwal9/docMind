@@ -48,6 +48,27 @@ type queryOutcome struct {
 	semanticSim float64
 }
 
+type validatedQuery struct {
+	queryText     string
+	asOf          string
+	topK          int32
+	ablationMode  string
+	bypassCache   bool
+	retrievalOnly bool
+	tenantID      string
+	role          string
+	scope         cache.CacheScope
+}
+
+type auditRecord struct {
+	scope     cache.CacheScope
+	queryText string
+	cacheTier string
+	cacheKey  string
+	payload   *cache.CachedPayload
+	latencyMS float64
+}
+
 // NewServer constructs a handlers Server.
 func NewServer(
 	cfg *config.Config,
@@ -73,21 +94,16 @@ func (s *Server) Health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	pgStatus := "ok"
-	redisStatus := "ok"
-	code := http.StatusOK
+	pgStatus, redisStatus := "ok", "ok"
+	code, overall := http.StatusOK, "healthy"
 
 	if err := s.store.Ping(ctx); err != nil {
 		pgStatus = "error: " + err.Error()
-		code = http.StatusServiceUnavailable
+		code, overall = http.StatusServiceUnavailable, "degraded"
 	}
 	if err := s.cache.Ping(ctx); err != nil {
 		redisStatus = "error: " + err.Error()
-		code = http.StatusServiceUnavailable
-	}
-	overall := "healthy"
-	if code != http.StatusOK {
-		overall = "degraded"
+		code, overall = http.StatusServiceUnavailable, "degraded"
 	}
 	writeJSON(w, code, map[string]any{
 		"status":      overall,
@@ -139,32 +155,21 @@ type sseMetadataEnvelope struct {
 	TotalLatencyMS          float64 `json:"total_latency_ms"`
 }
 
-// Query handles POST /api/query with SSE streaming, ACL-scoped 2-tier Redis cache, and singleflight coalescing.
-func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	claims, ok := auth.ClaimsFromContext(r.Context())
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing verified JWT claims"})
-		return
-	}
-
+func parseAndValidateQuery(r *http.Request, claims *auth.Claims) (*validatedQuery, error) {
 	var req queryRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
-		return
+		return nil, errors.New("invalid JSON body")
 	}
 	queryText := strings.TrimSpace(req.Query)
 	if queryText == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "query is required"})
-		return
+		return nil, errors.New("query is required")
 	}
 	asOf := strings.TrimSpace(req.AsOfDate)
 	if asOf == "" {
 		asOf = time.Now().UTC().Format("2006-01-02")
 	}
 	if _, err := time.Parse("2006-01-02", asOf); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "as_of_date must be YYYY-MM-DD"})
-		return
+		return nil, errors.New("as_of_date must be YYYY-MM-DD")
 	}
 	topK := req.TopK
 	if topK <= 0 {
@@ -174,12 +179,29 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 	if ablationMode == "" {
 		ablationMode = "full"
 	}
-	bypassCache := req.BypassCache || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-DocMind-Bypass-Cache")), "true")
+	cacheDate := asOf
+	if req.RetrievalOnly {
+		cacheDate = asOf + ":ret"
+	}
+	bypassHeader := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-DocMind-Bypass-Cache")), "true")
+	return &validatedQuery{
+		queryText:     queryText,
+		asOf:          asOf,
+		topK:          topK,
+		ablationMode:  ablationMode,
+		bypassCache:   req.BypassCache || bypassHeader,
+		retrievalOnly: req.RetrievalOnly,
+		tenantID:      claims.TenantID,
+		role:          claims.Role,
+		scope:         cache.CacheScope{Tenant: claims.TenantID, Role: claims.Role, AsOfDate: cacheDate},
+	}, nil
+}
 
+func initSSEWriter(w http.ResponseWriter) (http.Flusher, bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported by response writer"})
-		return
+		return nil, false
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -187,153 +209,206 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	return flusher, true
+}
 
-	tenantID := claims.TenantID
-	role := claims.Role
-	cacheScope := asOf
-	if req.RetrievalOnly {
-		cacheScope = asOf + ":ret"
+// Query handles POST /api/query with SSE streaming, ACL-scoped 2-tier Redis cache, and singleflight coalescing.
+func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing verified JWT claims"})
+		return
 	}
-	exactKey := cache.ExactKey(tenantID, role, cacheScope, queryText)
-
-	// Tier 1: Exact ACL-scoped Redis cache
-	if !bypassCache {
-		if cached, key, hit, err := s.cache.GetExact(r.Context(), tenantID, role, cacheScope, queryText); err == nil && hit {
-			totalMS := float64(time.Since(start).Microseconds()) / 1000.0
-			writeSSE(w, flusher, "stage", map[string]any{"stage": "cache", "detail": "EXACT_HIT", "elapsed_ms": totalMS})
-			writeSSE(w, flusher, "token", map[string]string{"delta": cached.Answer})
-			env := sseMetadataEnvelope{
-				CachedPayload:           *cached,
-				CacheTier:               "EXACT_HIT",
-				CacheKey:                key,
-				SemanticCacheSimilarity: 1.0,
-				Coalesced:               false,
-				TotalLatencyMS:          totalMS,
-			}
-			writeSSE(w, flusher, "metadata", env)
-			writeSSE(w, flusher, "done", map[string]any{"cache_tier": "EXACT_HIT", "cache_key": key, "total_latency_ms": totalMS, "coalesced": false})
-			s.recordQueryAudit(r.Context(), tenantID, role, queryText, asOf, "EXACT_HIT", key, cached, totalMS)
-			return
-		}
+	vq, err := parseAndValidateQuery(r, claims)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	flusher, ok := initSSEWriter(w)
+	if !ok {
+		return
 	}
 
-	// Tier 2: Semantic ACL-scoped Redis cache (calls RagWorker.EmbedText once; vector reused on miss)
-	var queryEmbedding []float32
-	if !bypassCache {
-		if embResp, err := s.grpcCli.EmbedText(r.Context(), queryText); err == nil && len(embResp.Embedding) > 0 {
-			queryEmbedding = embResp.Embedding
-			if cached, partKey, sim, hit, serr := s.cache.FindSemanticHit(r.Context(), tenantID, role, cacheScope, queryEmbedding); serr == nil && hit {
-				totalMS := float64(time.Since(start).Microseconds()) / 1000.0
-				writeSSE(w, flusher, "stage", map[string]any{"stage": "cache", "detail": fmt.Sprintf("SEMANTIC_HIT (%.4f)", sim), "elapsed_ms": totalMS})
-				writeSSE(w, flusher, "token", map[string]string{"delta": cached.Answer})
-				env := sseMetadataEnvelope{
-					CachedPayload:           *cached,
-					CacheTier:               "SEMANTIC_HIT",
-					CacheKey:                partKey,
-					SemanticCacheSimilarity: sim,
-					Coalesced:               false,
-					TotalLatencyMS:          totalMS,
-				}
-				writeSSE(w, flusher, "metadata", env)
-				writeSSE(w, flusher, "done", map[string]any{"cache_tier": "SEMANTIC_HIT", "cache_key": partKey, "semantic_cache_similarity": sim, "total_latency_ms": totalMS, "coalesced": false})
-				s.recordQueryAudit(r.Context(), tenantID, role, queryText, asOf, "SEMANTIC_HIT", partKey, cached, totalMS)
-				return
-			}
-		} else if err != nil {
-			log.Printf("semantic cache embed lookup failed (continuing to RAG): %v", err)
-		}
+	queryVec, served := s.tryServeCachedQuery(r.Context(), w, flusher, start, vq)
+	if served {
+		return
 	}
+	outcome, coalesced, err := s.runCoalescedRAG(w, flusher, vq, queryVec)
+	if err != nil {
+		writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
+		return
+	}
+	totalMS := float64(time.Since(start).Microseconds()) / 1000.0
+	if coalesced {
+		s.metrics.SingleflightCoalescedTot.WithLabelValues(vq.role).Inc()
+		writeSSE(w, flusher, "stage", map[string]any{"stage": "singleflight", "detail": "COALESCED", "elapsed_ms": totalMS})
+		writeSSE(w, flusher, "token", map[string]string{"delta": outcome.payload.Answer})
+	}
+	emitCompletionEvents(w, flusher, outcome, coalesced, totalMS)
+	s.recordQueryAudit(r.Context(), auditRecord{
+		scope:     cache.CacheScope{Tenant: vq.tenantID, Role: vq.role, AsOfDate: vq.asOf},
+		queryText: vq.queryText,
+		cacheTier: outcome.cacheTier,
+		cacheKey:  outcome.cacheKey,
+		payload:   &outcome.payload,
+		latencyMS: totalMS,
+	})
+}
 
-	// Cache miss (or bypass): coalesce identical concurrent flights via singleflight.Group
-	coalesceKey := cache.CoalesceKey(tenantID, role, cacheScope, queryText)
+func (s *Server) tryServeCachedQuery(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	start time.Time,
+	vq *validatedQuery,
+) ([]float32, bool) {
+	if vq.bypassCache {
+		return nil, false
+	}
+	if cached, key, hit, err := s.cache.GetExact(ctx, vq.scope, vq.queryText); err == nil && hit {
+		s.emitCacheHit(ctx, w, flusher, start, vq, "EXACT_HIT", key, 1.0, cached)
+		return nil, true
+	}
+	embResp, err := s.grpcCli.EmbedText(ctx, vq.queryText)
+	if err != nil {
+		log.Printf("semantic cache embed lookup failed (continuing to RAG): %v", err)
+		return nil, false
+	}
+	if len(embResp.Embedding) == 0 {
+		return nil, false
+	}
+	if cached, partKey, sim, hit, serr := s.cache.FindSemanticHit(ctx, vq.scope, embResp.Embedding); serr == nil && hit {
+		s.emitCacheHit(ctx, w, flusher, start, vq, "SEMANTIC_HIT", partKey, sim, cached)
+		return embResp.Embedding, true
+	}
+	return embResp.Embedding, false
+}
+
+func (s *Server) emitCacheHit(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	start time.Time,
+	vq *validatedQuery,
+	tier, key string,
+	sim float64,
+	cached *cache.CachedPayload,
+) {
+	totalMS := float64(time.Since(start).Microseconds()) / 1000.0
+	detail := tier
+	if tier == "SEMANTIC_HIT" {
+		detail = fmt.Sprintf("SEMANTIC_HIT (%.4f)", sim)
+	}
+	writeSSE(w, flusher, "stage", map[string]any{"stage": "cache", "detail": detail, "elapsed_ms": totalMS})
+	writeSSE(w, flusher, "token", map[string]string{"delta": cached.Answer})
+	outcome := &queryOutcome{payload: *cached, cacheTier: tier, cacheKey: key, semanticSim: sim}
+	emitCompletionEvents(w, flusher, outcome, false, totalMS)
+	s.recordQueryAudit(ctx, auditRecord{
+		scope:     cache.CacheScope{Tenant: vq.tenantID, Role: vq.role, AsOfDate: vq.asOf},
+		queryText: vq.queryText,
+		cacheTier: tier,
+		cacheKey:  key,
+		payload:   cached,
+		latencyMS: totalMS,
+	})
+}
+
+func (s *Server) runCoalescedRAG(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	vq *validatedQuery,
+	queryVec []float32,
+) (*queryOutcome, bool, error) {
+	exactKey := cache.ExactKey(vq.scope.Tenant, vq.scope.Role, vq.scope.AsOfDate, vq.queryText)
+	coalesceKey := cache.CoalesceKey(vq.scope.Tenant, vq.scope.Role, vq.scope.AsOfDate, vq.queryText)
 	reqID := uuid.NewString()
-	outcome, coalesced, err := s.coalescer.Do(coalesceKey, func() (*queryOutcome, error) {
-		// Use a detached context bounded by timeout so one disconnecting caller does not kill coalesced peers
+
+	return s.coalescer.Do(coalesceKey, func() (*queryOutcome, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
 		stream, err := s.grpcCli.QueryStream(ctx, &pb.QueryRequest{
 			RequestId:      reqID,
-			TenantId:       tenantID,
-			UserRole:       role,
-			Query:          queryText,
-			AsOfDate:       asOf,
-			TopK:           topK,
-			AblationMode:   ablationMode,
-			QueryEmbedding: queryEmbedding,
-			RetrievalOnly:  req.RetrievalOnly,
+			TenantId:       vq.tenantID,
+			UserRole:       vq.role,
+			Query:          vq.queryText,
+			AsOfDate:       vq.asOf,
+			TopK:           vq.topK,
+			AblationMode:   vq.ablationMode,
+			QueryEmbedding: queryVec,
+			RetrievalOnly:  vq.retrievalOnly,
 		})
 		if err != nil {
 			return nil, err
 		}
-
-		var answerBuf strings.Builder
-		var meta *pb.MetadataPayload
-
-		for {
-			ev, err := stream.Recv()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-
-			switch payload := ev.Event.(type) {
-			case *pb.QueryEvent_Stage:
-				writeSSE(w, flusher, "stage", map[string]any{
-					"stage":      payload.Stage.Stage,
-					"detail":     payload.Stage.Detail,
-					"elapsed_ms": payload.Stage.ElapsedMs,
-				})
-			case *pb.QueryEvent_Token:
-				answerBuf.WriteString(payload.Token.Delta)
-				writeSSE(w, flusher, "token", map[string]string{"delta": payload.Token.Delta})
-			case *pb.QueryEvent_Metadata:
-				meta = payload.Metadata
-			}
+		answer, meta, err := consumeQueryStream(stream, w, flusher)
+		if err != nil {
+			return nil, err
 		}
-
-		if meta == nil {
-			return nil, fmt.Errorf("rag worker stream ended without metadata payload")
+		cachedPayload := protoMetadataToCachedPayload(vq, answer, meta)
+		if !vq.bypassCache {
+			s.persistQueryCache(ctx, vq, exactKey, queryVec, cachedPayload)
 		}
-
-		cachedPayload := protoMetadataToCachedPayload(queryText, tenantID, role, asOf, answerBuf.String(), meta)
-		if !bypassCache {
-			if _, err := s.cache.SetExact(ctx, tenantID, role, cacheScope, queryText, cachedPayload); err != nil {
-				log.Printf("failed to write exact Redis cache key %s: %v", exactKey, err)
-			}
-			vecToStore := queryEmbedding
-			if len(vecToStore) == 0 {
-				if embResp, eerr := s.grpcCli.EmbedText(ctx, queryText); eerr == nil && len(embResp.Embedding) > 0 {
-					vecToStore = embResp.Embedding
-				}
-			}
-			if len(vecToStore) > 0 {
-				if err := s.cache.StoreSemantic(ctx, tenantID, role, cacheScope, queryText, vecToStore, cachedPayload); err != nil {
-					log.Printf("failed to write semantic Redis cache partition: %v", err)
-				}
-			}
-		}
-
-		return &queryOutcome{
-			payload:   cachedPayload,
-			cacheTier: "MISS",
-			cacheKey:  exactKey,
-		}, nil
+		return &queryOutcome{payload: cachedPayload, cacheTier: "MISS", cacheKey: exactKey}, nil
 	})
-	if err != nil {
-		writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
-		return
-	}
+}
 
-	totalMS := float64(time.Since(start).Microseconds()) / 1000.0
-	if coalesced {
-		s.metrics.SingleflightCoalescedTot.WithLabelValues(role).Inc()
-		writeSSE(w, flusher, "stage", map[string]any{"stage": "singleflight", "detail": "COALESCED", "elapsed_ms": totalMS})
-		writeSSE(w, flusher, "token", map[string]string{"delta": outcome.payload.Answer})
+func consumeQueryStream(stream pb.RagWorker_QueryStreamClient, w http.ResponseWriter, flusher http.Flusher) (string, *pb.MetadataPayload, error) {
+	var answerBuf strings.Builder
+	var meta *pb.MetadataPayload
+	for {
+		ev, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		switch payload := ev.Event.(type) {
+		case *pb.QueryEvent_Stage:
+			writeSSE(w, flusher, "stage", map[string]any{
+				"stage":      payload.Stage.Stage,
+				"detail":     payload.Stage.Detail,
+				"elapsed_ms": payload.Stage.ElapsedMs,
+			})
+		case *pb.QueryEvent_Token:
+			answerBuf.WriteString(payload.Token.Delta)
+			writeSSE(w, flusher, "token", map[string]string{"delta": payload.Token.Delta})
+		case *pb.QueryEvent_Metadata:
+			meta = payload.Metadata
+		}
 	}
+	if meta == nil {
+		return "", nil, fmt.Errorf("rag worker stream ended without metadata payload")
+	}
+	return answerBuf.String(), meta, nil
+}
 
+func (s *Server) persistQueryCache(
+	ctx context.Context,
+	vq *validatedQuery,
+	exactKey string,
+	queryVec []float32,
+	payload cache.CachedPayload,
+) {
+	if _, err := s.cache.SetExact(ctx, vq.scope, vq.queryText, payload); err != nil {
+		log.Printf("failed to write exact Redis cache key %s: %v", exactKey, err)
+	}
+	vecToStore := queryVec
+	if len(vecToStore) == 0 {
+		if embResp, err := s.grpcCli.EmbedText(ctx, vq.queryText); err == nil && len(embResp.Embedding) > 0 {
+			vecToStore = embResp.Embedding
+		}
+	}
+	if len(vecToStore) > 0 {
+		if err := s.cache.StoreSemantic(ctx, vq.scope, vq.queryText, vecToStore, payload); err != nil {
+			log.Printf("failed to write semantic Redis cache partition: %v", err)
+		}
+	}
+}
+
+func emitCompletionEvents(w http.ResponseWriter, flusher http.Flusher, outcome *queryOutcome, coalesced bool, totalMS float64) {
 	env := sseMetadataEnvelope{
 		CachedPayload:           outcome.payload,
 		CacheTier:               outcome.cacheTier,
@@ -343,37 +418,35 @@ func (s *Server) Query(w http.ResponseWriter, r *http.Request) {
 		TotalLatencyMS:          totalMS,
 	}
 	writeSSE(w, flusher, "metadata", env)
-	writeSSE(w, flusher, "done", map[string]any{
+	done := map[string]any{
 		"cache_tier":       outcome.cacheTier,
 		"cache_key":        outcome.cacheKey,
 		"total_latency_ms": totalMS,
 		"coalesced":        coalesced,
-	})
-	s.recordQueryAudit(r.Context(), tenantID, role, queryText, asOf, outcome.cacheTier, outcome.cacheKey, &outcome.payload, totalMS)
+	}
+	if outcome.cacheTier == "SEMANTIC_HIT" {
+		done["semantic_cache_similarity"] = outcome.semanticSim
+	}
+	writeSSE(w, flusher, "done", done)
 }
 
-func (s *Server) recordQueryAudit(
-	ctx context.Context,
-	tenantID, role, queryText, asOf, cacheTier, cacheKey string,
-	payload *cache.CachedPayload,
-	latencyMS float64,
-) {
-	s.metrics.CacheHitsTotal.WithLabelValues(cacheTier, role).Inc()
-	s.cache.RecordStat(ctx, role, cacheTier)
+func (s *Server) recordQueryAudit(ctx context.Context, rec auditRecord) {
+	s.metrics.CacheHitsTotal.WithLabelValues(rec.cacheTier, rec.scope.Role).Inc()
+	s.cache.RecordStat(ctx, rec.scope.Role, rec.cacheTier)
 	auditCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.store.InsertAuditLog(auditCtx, db.AuditLogEntry{
-		TenantID:         tenantID,
-		UserRole:         role,
-		QueryText:        queryText,
-		AsOfDate:         asOf,
-		CacheTier:        cacheTier,
-		CacheKey:         cacheKey,
-		RLSRoleClaim:     role,
-		ChunksRetrieved:  len(payload.Citations),
-		ChunksSuperseded: int(payload.Telemetry.SupersededCandidates),
-		Abstained:        payload.Verification.Abstained,
-		LatencyMS:        latencyMS,
+		TenantID:         rec.scope.Tenant,
+		UserRole:         rec.scope.Role,
+		QueryText:        rec.queryText,
+		AsOfDate:         rec.scope.AsOfDate,
+		CacheTier:        rec.cacheTier,
+		CacheKey:         rec.cacheKey,
+		RLSRoleClaim:     rec.scope.Role,
+		ChunksRetrieved:  len(rec.payload.Citations),
+		ChunksSuperseded: int(rec.payload.Telemetry.SupersededCandidates),
+		Abstained:        rec.payload.Verification.Abstained,
+		LatencyMS:        rec.latencyMS,
 	}); err != nil {
 		log.Printf("failed to insert audit_log: %v", err)
 	}
@@ -411,7 +484,6 @@ func (s *Server) GetDocumentPDF(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid document UUID"})
 		return
 	}
-
 	rec, err := s.store.GetDocumentForPDF(r.Context(), claims.TenantID, claims.Role, docID)
 	if errors.Is(err, db.ErrForbiddenOrNotFound) {
 		s.metrics.RLSDenialsTotal.WithLabelValues("document_pdf", claims.Role).Inc()
@@ -424,30 +496,77 @@ func (s *Server) GetDocumentPDF(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.streamSafePDFFile(w, rec.Filename)
+}
 
+func (s *Server) streamSafePDFFile(w http.ResponseWriter, filename string) {
 	absBase, err := filepath.Abs(s.cfg.CorpusDir)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid corpus directory configuration"})
 		return
 	}
-	safeFile := filepath.Base(rec.Filename)
+	safeFile := filepath.Base(filename)
 	absTarget := filepath.Clean(filepath.Join(absBase, safeFile))
 	if !strings.HasPrefix(absTarget, absBase+string(os.PathSeparator)) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid document path"})
 		return
 	}
-
 	f, err := os.Open(absTarget)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "PDF artifact not found on storage volume"})
 		return
 	}
 	defer func() { _ = f.Close() }()
-
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeFile))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, f)
+}
+
+func parseUploadRequest(r *http.Request, tenantID string) (*pb.IngestRequest, error) {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		return nil, fmt.Errorf("invalid multipart form: %w", err)
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return nil, errors.New("file field is required")
+	}
+	defer func() { _ = file.Close() }()
+	pdfBytes, err := io.ReadAll(io.LimitReader(file, 32<<20))
+	if err != nil {
+		return nil, errors.New("failed to read PDF bytes")
+	}
+	if !bytes.HasPrefix(pdfBytes, []byte("%PDF")) {
+		return nil, errors.New("uploaded file must be a valid PDF")
+	}
+	accessRoles := splitLowerCSV(r.FormValue("access_roles"))
+	req := &pb.IngestRequest{
+		TenantId:        tenantID,
+		DocCode:         strings.TrimSpace(r.FormValue("doc_code")),
+		Version:         strings.TrimSpace(r.FormValue("version")),
+		Title:           strings.TrimSpace(r.FormValue("title")),
+		Category:        strings.TrimSpace(r.FormValue("category")),
+		AccessRoles:     accessRoles,
+		EffectiveFrom:   strings.TrimSpace(r.FormValue("effective_from")),
+		EffectiveTo:     strings.TrimSpace(r.FormValue("effective_to")),
+		SupersedesDocId: strings.TrimSpace(r.FormValue("supersedes_doc_id")),
+		Filename:        filepath.Base(header.Filename),
+		PdfBytes:        pdfBytes,
+	}
+	if req.DocCode == "" || req.Version == "" || req.Title == "" || req.EffectiveFrom == "" || len(req.AccessRoles) == 0 {
+		return nil, errors.New("doc_code, version, title, effective_from, and access_roles are required")
+	}
+	return req, nil
+}
+
+func splitLowerCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(strings.TrimSpace(raw), ",") {
+		if trimmed := strings.ToLower(strings.TrimSpace(part)); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // UploadDocument handles POST /api/documents/upload (multipart PDF -> gRPC IngestDocument).
@@ -457,64 +576,14 @@ func (s *Server) UploadDocument(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing verified JWT claims"})
 		return
 	}
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart form: " + err.Error()})
-		return
-	}
-	file, header, err := r.FormFile("file")
+	ingestReq, err := parseUploadRequest(r, claims.TenantID)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "file field is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	defer func() { _ = file.Close() }()
-
-	pdfBytes, err := io.ReadAll(io.LimitReader(file, 32<<20))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read PDF bytes"})
-		return
-	}
-	if !bytes.HasPrefix(pdfBytes, []byte("%PDF")) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "uploaded file must be a valid PDF"})
-		return
-	}
-
-	docCode := strings.TrimSpace(r.FormValue("doc_code"))
-	version := strings.TrimSpace(r.FormValue("version"))
-	title := strings.TrimSpace(r.FormValue("title"))
-	category := strings.TrimSpace(r.FormValue("category"))
-	effFrom := strings.TrimSpace(r.FormValue("effective_from"))
-	effTo := strings.TrimSpace(r.FormValue("effective_to"))
-	supersedes := strings.TrimSpace(r.FormValue("supersedes_doc_id"))
-	rawRoles := strings.TrimSpace(r.FormValue("access_roles"))
-
-	var accessRoles []string
-	for _, role := range strings.Split(rawRoles, ",") {
-		if trimmed := strings.ToLower(strings.TrimSpace(role)); trimmed != "" {
-			accessRoles = append(accessRoles, trimmed)
-		}
-	}
-	if docCode == "" || version == "" || title == "" || effFrom == "" || len(accessRoles) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "doc_code, version, title, effective_from, and access_roles are required",
-		})
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	resp, err := s.grpcCli.IngestDocument(ctx, &pb.IngestRequest{
-		TenantId:        claims.TenantID,
-		DocCode:         docCode,
-		Version:         version,
-		Title:           title,
-		Category:        category,
-		AccessRoles:     accessRoles,
-		EffectiveFrom:   effFrom,
-		EffectiveTo:     effTo,
-		SupersedesDocId: supersedes,
-		Filename:        filepath.Base(header.Filename),
-		PdfBytes:        pdfBytes,
-	})
+	resp, err := s.grpcCli.IngestDocument(ctx, ingestReq)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -549,7 +618,6 @@ func (s *Server) Diff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "old_doc_id and new_doc_id are required"})
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	resp, err := s.grpcCli.ComputePolicyDiff(ctx, &pb.DiffRequest{
@@ -559,25 +627,29 @@ func (s *Server) Diff(w http.ResponseWriter, r *http.Request) {
 		NewDocId: newID,
 	})
 	if err != nil {
-		st, _ := status.FromError(err)
-		switch st.Code() {
-		case codes.PermissionDenied:
-			s.metrics.RLSDenialsTotal.WithLabelValues("policy_diff", claims.Role).Inc()
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": st.Message()})
-		case codes.InvalidArgument:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": st.Message()})
-		default:
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		}
+		s.writeDiffError(w, claims.Role, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, formatDiffResponse(resp))
+}
 
+func (s *Server) writeDiffError(w http.ResponseWriter, role string, err error) {
+	st, _ := status.FromError(err)
+	switch st.Code() {
+	case codes.PermissionDenied:
+		s.metrics.RLSDenialsTotal.WithLabelValues("policy_diff", role).Inc()
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": st.Message()})
+	case codes.InvalidArgument:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": st.Message()})
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
+func formatDiffResponse(resp *pb.DiffResponse) map[string]any {
 	lines := make([]map[string]any, 0, len(resp.DiffLines))
 	for _, dl := range resp.DiffLines {
-		item := map[string]any{
-			"kind": dl.Kind,
-			"text": dl.Text,
-		}
+		item := map[string]any{"kind": dl.Kind, "text": dl.Text}
 		if dl.OldLine != nil {
 			item["old_line"] = *dl.OldLine
 		}
@@ -586,8 +658,7 @@ func (s *Server) Diff(w http.ResponseWriter, r *http.Request) {
 		}
 		lines = append(lines, item)
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"old_doc_id":          resp.OldDocId,
 		"old_doc_code":        resp.OldDocCode,
 		"old_version":         resp.OldVersion,
@@ -600,24 +671,18 @@ func (s *Server) Diff(w http.ResponseWriter, r *http.Request) {
 		"new_effective_range": resp.NewEffectiveRange,
 		"diff_lines":          lines,
 		"unified_diff":        resp.UnifiedDiff,
-	})
+	}
 }
 
 // Evals handles GET /api/evals reading real benchmark JSON artifacts (no fake data if unrun).
 func (s *Server) Evals(w http.ResponseWriter, r *http.Request) {
 	summaryPath := filepath.Join(s.cfg.EvalsResultsDir, "summary.json")
 	casesPath := filepath.Join(s.cfg.EvalsResultsDir, "cases.json")
-
 	summaryBytes, err := os.ReadFile(summaryPath)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":  "not_run",
-			"summary": nil,
-			"cases":   []any{},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_run", "summary": nil, "cases": []any{}})
 		return
 	}
-
 	var summary any
 	if err := json.Unmarshal(summaryBytes, &summary); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid eval summary JSON"})
@@ -627,11 +692,7 @@ func (s *Server) Evals(w http.ResponseWriter, r *http.Request) {
 	if casesBytes, err := os.ReadFile(casesPath); err == nil {
 		_ = json.Unmarshal(casesBytes, &cases)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ready",
-		"summary": summary,
-		"cases":   cases,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "summary": summary, "cases": cases})
 }
 
 // Audit handles GET /api/audit returning Postgres audit_logs, Redis partition metadata, and k6 summary.
@@ -647,7 +708,6 @@ func (s *Server) Audit(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
-
 	logs, err := s.store.ListAuditLogs(r.Context(), claims.TenantID, limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -658,13 +718,11 @@ func (s *Server) Audit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-
 	var k6Summary any
 	k6Path := filepath.Join(s.cfg.LoadtestResultsDir, "k6_summary.json")
 	if raw, err := os.ReadFile(k6Path); err == nil {
 		_ = json.Unmarshal(raw, &k6Summary)
 	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"audit_logs": logs,
 		"redis":      redisSnap,
@@ -672,12 +730,28 @@ func (s *Server) Audit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func protoMetadataToCachedPayload(query, tenantID, role, asOf, answer string, meta *pb.MetadataPayload) cache.CachedPayload {
-	citations := make([]cache.CitationDTO, 0, len(meta.Citations))
-	for _, c := range meta.Citations {
+func protoMetadataToCachedPayload(vq *validatedQuery, answer string, meta *pb.MetadataPayload) cache.CachedPayload {
+	return cache.CachedPayload{
+		Query:             vq.queryText,
+		Role:              vq.role,
+		TenantID:          vq.tenantID,
+		AsOfDate:          vq.asOf,
+		Answer:            answer,
+		Citations:         mapCitations(meta.Citations),
+		XRayCandidates:    mapXRay(meta.XrayCandidates),
+		SupersessionAlert: mapSupersession(meta.SupersessionAlert),
+		Telemetry:         mapTelemetry(meta.Telemetry),
+		Verification:      mapVerification(meta.Verification),
+		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func mapCitations(items []*pb.Citation) []cache.CitationDTO {
+	out := make([]cache.CitationDTO, 0, len(items))
+	for _, c := range items {
 		var bbox any
 		_ = json.Unmarshal([]byte(c.BboxJson), &bbox)
-		citations = append(citations, cache.CitationDTO{
+		out = append(out, cache.CitationDTO{
 			Index:         c.Index,
 			ChunkID:       c.ChunkId,
 			DocumentID:    c.DocumentId,
@@ -694,12 +768,15 @@ func protoMetadataToCachedPayload(query, tenantID, role, asOf, answer string, me
 			ContentType:   c.ContentType,
 		})
 	}
+	return out
+}
 
-	xray := make([]cache.XRayCandidateDTO, 0, len(meta.XrayCandidates))
-	for _, x := range meta.XrayCandidates {
+func mapXRay(items []*pb.XRayCandidate) []cache.XRayCandidateDTO {
+	out := make([]cache.XRayCandidateDTO, 0, len(items))
+	for _, x := range items {
 		var bbox any
 		_ = json.Unmarshal([]byte(x.BboxJson), &bbox)
-		xray = append(xray, cache.XRayCandidateDTO{
+		out = append(out, cache.XRayCandidateDTO{
 			ChunkID:       x.ChunkId,
 			DocumentID:    x.DocumentId,
 			DocCode:       x.DocCode,
@@ -716,72 +793,63 @@ func protoMetadataToCachedPayload(query, tenantID, role, asOf, answer string, me
 			Status:        x.Status,
 		})
 	}
+	return out
+}
 
-	var sup cache.SupersessionDTO
-	if meta.SupersessionAlert != nil {
-		diffLines := meta.SupersessionAlert.DiffLines
-		if diffLines == nil {
-			diffLines = []string{}
-		}
-		sup = cache.SupersessionDTO{
-			Detected:          meta.SupersessionAlert.Detected,
-			OldDocID:          meta.SupersessionAlert.OldDocId,
-			OldDocCode:        meta.SupersessionAlert.OldDocCode,
-			OldVersion:        meta.SupersessionAlert.OldVersion,
-			OldEffectiveRange: meta.SupersessionAlert.OldEffectiveRange,
-			OldExcerpt:        meta.SupersessionAlert.OldExcerpt,
-			NewDocID:          meta.SupersessionAlert.NewDocId,
-			NewDocCode:        meta.SupersessionAlert.NewDocCode,
-			NewVersion:        meta.SupersessionAlert.NewVersion,
-			NewEffectiveRange: meta.SupersessionAlert.NewEffectiveRange,
-			NewExcerpt:        meta.SupersessionAlert.NewExcerpt,
-			DiffLines:         diffLines,
-		}
-	} else {
-		sup.DiffLines = []string{}
+func mapSupersession(src *pb.SupersessionAlert) cache.SupersessionDTO {
+	if src == nil {
+		return cache.SupersessionDTO{DiffLines: []string{}}
 	}
-
-	var tel cache.TelemetryDTO
-	if meta.Telemetry != nil {
-		tel = cache.TelemetryDTO{
-			EmbedMS:              meta.Telemetry.EmbedMs,
-			BM25VectorMS:         meta.Telemetry.Bm25VectorMs,
-			RerankMS:             meta.Telemetry.RerankMs,
-			LLMTTFTMS:            meta.Telemetry.LlmTtftMs,
-			LLMTotalMS:           meta.Telemetry.LlmTotalMs,
-			RLSRoleEnforced:      meta.Telemetry.RlsRoleEnforced,
-			RLSAllowedTags:       meta.Telemetry.RlsAllowedTags,
-			TotalCorpusChunks:    meta.Telemetry.TotalCorpusChunks,
-			VisibleActiveChunks:  meta.Telemetry.VisibleActiveChunks,
-			SupersededCandidates: meta.Telemetry.SupersededCandidates,
-			ModelName:            meta.Telemetry.ModelName,
-		}
+	diffLines := src.DiffLines
+	if diffLines == nil {
+		diffLines = []string{}
 	}
-
-	var ver cache.VerificationDTO
-	if meta.Verification != nil {
-		ver = cache.VerificationDTO{
-			Abstained:         meta.Verification.Abstained,
-			AbstentionReason:  meta.Verification.AbstentionReason,
-			FaithfulnessScore: meta.Verification.FaithfulnessScore,
-			SupportedClaims:   meta.Verification.SupportedClaims,
-			TotalClaims:       meta.Verification.TotalClaims,
-			TopRerankScore:    meta.Verification.TopRerankScore,
-		}
+	return cache.SupersessionDTO{
+		Detected:          src.Detected,
+		OldDocID:          src.OldDocId,
+		OldDocCode:        src.OldDocCode,
+		OldVersion:        src.OldVersion,
+		OldEffectiveRange: src.OldEffectiveRange,
+		OldExcerpt:        src.OldExcerpt,
+		NewDocID:          src.NewDocId,
+		NewDocCode:        src.NewDocCode,
+		NewVersion:        src.NewVersion,
+		NewEffectiveRange: src.NewEffectiveRange,
+		NewExcerpt:        src.NewExcerpt,
+		DiffLines:         diffLines,
 	}
+}
 
-	return cache.CachedPayload{
-		Query:             query,
-		Role:              role,
-		TenantID:          tenantID,
-		AsOfDate:          asOf,
-		Answer:            answer,
-		Citations:         citations,
-		XRayCandidates:    xray,
-		SupersessionAlert: sup,
-		Telemetry:         tel,
-		Verification:      ver,
-		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+func mapTelemetry(src *pb.Telemetry) cache.TelemetryDTO {
+	if src == nil {
+		return cache.TelemetryDTO{}
+	}
+	return cache.TelemetryDTO{
+		EmbedMS:              src.EmbedMs,
+		BM25VectorMS:         src.Bm25VectorMs,
+		RerankMS:             src.RerankMs,
+		LLMTTFTMS:            src.LlmTtftMs,
+		LLMTotalMS:           src.LlmTotalMs,
+		RLSRoleEnforced:      src.RlsRoleEnforced,
+		RLSAllowedTags:       src.RlsAllowedTags,
+		TotalCorpusChunks:    src.TotalCorpusChunks,
+		VisibleActiveChunks:  src.VisibleActiveChunks,
+		SupersededCandidates: src.SupersededCandidates,
+		ModelName:            src.ModelName,
+	}
+}
+
+func mapVerification(src *pb.Verification) cache.VerificationDTO {
+	if src == nil {
+		return cache.VerificationDTO{}
+	}
+	return cache.VerificationDTO{
+		Abstained:         src.Abstained,
+		AbstentionReason:  src.AbstentionReason,
+		FaithfulnessScore: src.FaithfulnessScore,
+		SupportedClaims:   src.SupportedClaims,
+		TotalClaims:       src.TotalClaims,
+		TopRerankScore:    src.TopRerankScore,
 	}
 }
 
